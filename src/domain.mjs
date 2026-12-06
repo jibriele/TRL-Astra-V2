@@ -19,9 +19,9 @@ export const TRANSIT = {
   TJ: 'BUS',
   KRL: 'RAIL',
   MRT: 'SUBWAY',
-  LRT: 'TRAM',
-  LRTJ: 'TRAM',
-  LRTJB: 'TRAM',
+  LRT: 'LIGHT_RAIL',
+  LRTJ: 'LIGHT_RAIL',
+  LRTJB: 'LIGHT_RAIL',
   ANGKOT: 'BUS',
 }
 
@@ -197,19 +197,70 @@ export function analyzeModePlan(modeText = '', fallbackModes = null) {
   }
 }
 
-export function recoverOrigin(row, headers, lookup = {}) {
-  if (row.point || lookup[normalize(row.query)] || row.query) return row
-  const raw = String(row.cells?.[headers.indexOf('Asal_Asli_Responden')] ?? '').trim()
-  const district = raw.match(/\b[Kk]ecamatan\s+([\p{L} -]+?)(?=\s+(?:dan\s+)?(?:[Kk]abupaten|[Kk]ota)\s|,|$)/u)?.[1]?.trim()
-  const municipality = raw.match(/\b([Kk]abupaten|[Kk]ota)\s+([\p{L} -]+?)(?=,|$)/u)
-  const exactMunicipality = municipality && raw.toLowerCase().startsWith(municipality[0].toLowerCase())
-  const dki = /^(?:dki\s+)?jakarta(?:\s+(?:barat|pusat|selatan|utara|timur))?$/.test(normalize(raw))
-  if (!dki && !(municipality && (district || exactMunicipality))) return row
-  const area = dki ? raw : municipality[0]
-  const query = [district && !dki ? 'Kecamatan '+district : '',area,'Indonesia'].filter(Boolean).join(', ')
-  return {...row,query,city:area,point:lookup[normalize(query)] || null,
-    precision:district ? 'DISTRICT_AREA' : 'ADMINISTRATIVE_CENTER_PROXY',originStatus:'ROUTING_QUERY_ADMIN_PROXY',
-    originAssumption:'Asal perkiraan berdasarkan wilayah administratif yang tertulis pada jawaban survei.'}
+export function recoverOrigin(row, headers = [], lookup = {}) {
+  if (row.point || lookup[normalize(row.query)]) return row
+  const normHeaders = Array.isArray(headers) ? headers.map(h => normalize(h).replace(/[\s-]+/g, '_')) : []
+  const pickCell = (...names) => {
+    for (const name of names) {
+      const idx = normHeaders.indexOf(name)
+      if (idx >= 0 && String(row.cells?.[idx] ?? '').trim() !== '') return String(row.cells[idx]).trim()
+    }
+    return ''
+  }
+
+  // Check if source already has structured Kecamatan + Kota/Kabupaten when query is missing or flagged for clarification
+  const structuredKec = pickCell('asal_kecamatan_teridentifikasi')
+  const structuredCity = row.city || pickCell('asal_kota_kabupaten_teridentifikasi')
+  const needsClarify = !row.query || /NEEDS_(LOCATION_CLARIFICATION|GEOGRAPHIC_REVIEW)|NO_ROUTABLE_PROXY/.test(row.originStatus)
+  if (!needsClarify) return row
+
+  const raw = String(pickCell('asal_asli_responden', 'lokasi_asal_mentah', 'alamat_asal') || row.query || '').trim()
+  const districtFromRaw = raw.match(/\b[Kk]ecamatan\s+([\p{L} -]+?)(?=\s+(?:dan\s+)?(?:[Kk]abupaten|[Kk]ota)\s|,|$)/u)?.[1]?.trim()
+  const municipalityFromRaw = raw.match(/\b([Kk]abupaten|[Kk]ota)\s+([\p{L} -]+?)(?=,|$)/u)
+  const exactMunicipality = municipalityFromRaw && raw.toLowerCase().startsWith(municipalityFromRaw[0].toLowerCase())
+  const dkiFromRaw = /^(?:dki\s+)?jakarta(?:\s+(?:barat|pusat|selatan|utara|timur))?$/.test(normalize(raw))
+  const explicitStructuredCity = structuredCity && (
+    /^(?:kota|kabupaten)\s+/i.test(structuredCity) ||
+    /^(?:dki\s+)?jakarta(?:\s+(?:barat|pusat|selatan|utara|timur))?$/i.test(structuredCity)
+  )
+
+  if (structuredKec && explicitStructuredCity) {
+    const kecLabel = /^kecamatan\s+/i.test(structuredKec) ? structuredKec : 'Kecamatan ' + structuredKec
+    const query = `${kecLabel}, ${structuredCity}, Indonesia`
+    return {
+      ...row,
+      query,
+      city: structuredCity,
+      point: lookup[normalize(query)] || null,
+      precision: 'DISTRICT_AREA',
+      originStatus: 'ROUTING_QUERY_ADMIN_PROXY',
+      originAssumption: 'Estimasi berbasis proxy dari kecamatan dan kota/kabupaten pada data sumber.',
+    }
+  }
+  if (!raw && explicitStructuredCity) {
+    const query = `${structuredCity}, Indonesia`
+    return {
+      ...row,
+      query,
+      city: structuredCity,
+      point: lookup[normalize(query)] || null,
+      precision: 'ADMINISTRATIVE_CENTER_PROXY',
+      originStatus: 'ROUTING_QUERY_ADMIN_PROXY',
+      originAssumption: 'Estimasi berbasis proxy dari wilayah administratif kota/kabupaten pada data sumber.',
+    }
+  }
+  if (!dkiFromRaw && !(municipalityFromRaw && (districtFromRaw || exactMunicipality))) return row
+  const area = dkiFromRaw ? raw : municipalityFromRaw[0]
+  const query = [districtFromRaw && !dkiFromRaw ? 'Kecamatan ' + districtFromRaw : '', area, 'Indonesia'].filter(Boolean).join(', ')
+  return {
+    ...row,
+    query,
+    city: area,
+    point: lookup[normalize(query)] || null,
+    precision: districtFromRaw ? 'DISTRICT_AREA' : 'ADMINISTRATIVE_CENTER_PROXY',
+    originStatus: 'ROUTING_QUERY_ADMIN_PROXY',
+    originAssumption: 'Asal perkiraan berdasarkan wilayah administratif yang tertulis pada jawaban survei.',
+  }
 }
 
 export function jakartaOrigin(city = '') {

@@ -1,7 +1,19 @@
-import {analyzeModePlan, auditStatusLabels, jakartaOrigin, MODES, RAIL_MODES, readPoint, ROAD, TRANSIT} from './domain.mjs'
+import {analyzeModePlan, auditStatusLabels, jakartaOrigin, MODES, normalize, RAIL_MODES, readPoint, ROAD, TRANSIT} from './domain.mjs'
 
 const roadModes = {CAR: 'DRIVE', MOTOR: 'TWO_WHEELER', BIKE: 'BICYCLE', WALK: 'WALK'}
-const transitModes = {TJ: 'BUS', KRL: 'RAIL', MRT: 'SUBWAY', LRT: 'TRAM', LRTJ: 'TRAM', LRTJB: 'TRAM', ANGKOT: 'BUS'}
+const transitModes = {TJ: 'BUS', KRL: 'RAIL', MRT: 'SUBWAY', LRT: 'LIGHT_RAIL', LRTJ: 'LIGHT_RAIL', LRTJB: 'LIGHT_RAIL', ANGKOT: 'BUS'}
+const VALID_TRANSIT_TRAVEL_MODES = new Set(['BUS', 'SUBWAY', 'TRAIN', 'LIGHT_RAIL', 'RAIL'])
+
+export function buildAllowedTravelModes(modes, {includeBus = false} = {}) {
+  const out = []
+  for (const item of modes || []) {
+    const mapped = transitModes[item] || 'BUS'
+    const safe = VALID_TRANSIT_TRAVEL_MODES.has(mapped) ? mapped : 'BUS'
+    if (!out.includes(safe)) out.push(safe)
+  }
+  if (includeBus && !out.includes('BUS')) out.push('BUS')
+  return out.length ? out : ['BUS']
+}
 const stationTypes = {
   KRL: ['train_station'],
   MRT: ['subway_station'],
@@ -44,9 +56,11 @@ export function parseInput(raw) {
   const boardingStation = typeof raw.boardingStation === 'string' ? raw.boardingStation.trim().slice(0, 140) : ''
   const alightingStation = typeof raw.alightingStation === 'string' ? raw.alightingStation.trim().slice(0, 140) : ''
   const originPrecision = typeof raw.originPrecision === 'string' ? raw.originPrecision.trim().slice(0, 60) : ''
+  const rowId = typeof raw.rowId === 'string' ? raw.rowId.trim().replace(/[^A-Za-z0-9._-]/g, '').slice(0, 40) : ''
   if ((!origin && (!query || query.length > 220)) || !destination || typeof raw.departure !== 'string'
     || !Number.isFinite(Date.parse(raw.departure))) return null
   return {
+    rowId,
     origin,
     destination,
     query,
@@ -73,8 +87,77 @@ export function googleError(status, reason, code = 'GOOGLE_UNAVAILABLE', extra =
     api: extra.api || '',
     errorType: extra.errorType || 'api_config',
     cloudConsoleHint: extra.cloudConsoleHint || '',
+    googleMessage: extra.googleMessage || '',
+    rowAuditStatus: extra.rowAuditStatus || '',
+    sentModes: Array.isArray(extra.sentModes) ? extra.sentModes : [],
+    testedId: extra.testedId || '',
     code,
   })
+}
+
+export function sanitizeGoogleMessage(rawMessage, sensitiveValues = []) {
+  let text = String(rawMessage || '').replace(/\s+/g, ' ').trim()
+  if (!text) return ''
+  text = text.replace(/AIza[0-9A-Za-z_-]{20,}/g, '[KEY_DISAMARKAN]')
+  text = text.replace(/([?&]key=)[^&\s"']+/gi, '$1[KEY_DISAMARKAN]')
+  text = text.replace(/(X-Goog-Api-Key\s*[:=]\s*)\S+/gi, '$1[KEY_DISAMARKAN]')
+  for (const secret of sensitiveValues || []) {
+    if (typeof secret !== 'string') continue
+    const clean = secret.trim()
+    if (clean.length < 4) continue
+    const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const replacement = validKey(clean) ? '[KEY_DISAMARKAN]' : '[alamat disamarkan]'
+    text = text.replace(new RegExp(escaped, 'gi'), replacement)
+  }
+  text = text.replace(/(\b(?:address|text_?query)\b\s*[:=]\s*["'])([^"']{6,})(["'])/gi, '$1[alamat disamarkan]$3')
+  return text.length > 280 ? text.slice(0, 277) + '…' : text
+}
+
+export function classifyGoogle400(data, rawMessage = '', context = {}) {
+  const details = Array.isArray(data?.error?.details) ? data.error.details : []
+  const fieldViolations = details.flatMap(item => Array.isArray(item?.fieldViolations) ? item.fieldViolations : [])
+  const fieldNames = fieldViolations.map(item => String(item?.field || '').toLowerCase()).filter(Boolean)
+  const violationText = fieldViolations
+    .map(item => [item?.field, item?.description].filter(Boolean).join(': '))
+    .join(' ')
+  const combined = [rawMessage, violationText].filter(Boolean).join(' ')
+  const lower = combined.toLowerCase()
+
+  const batchMappingFieldPattern = /(?:^|\.)(?:transit_?preferences|allowed_?travel_?modes|routing_?preference|travel_?mode|field_?mask|included_?types|rank_?preference|language_?code|region_?code|compute_?alternative_?routes)\b/i
+  const batchMappingTextPattern = /\b(?:transit_?preferences|allowed_?travel_?modes|routing_?preference|travel_?mode|field_?mask|x-goog-fieldmask|included_?types|rank_?preference|transittravelmode|routetravelmode)\b|unknown name|cannot find field|invalid json payload|type\.googleapis\.com\/google\.maps\.routing/i
+
+  if (fieldNames.some(name => batchMappingFieldPattern.test(name)) || batchMappingTextPattern.test(combined)) {
+    return {
+      scope: 'batch_mapping',
+      code: 'GOOGLE_REQUEST_MAPPING',
+      errorType: 'request_mapping',
+      rowAuditStatus: '',
+    }
+  }
+
+  const rowFieldPattern = /(?:^|\.)(?:origin|place_?id|lat_?lng|latitude|longitude|text_?query|address|location_?restriction|location_?bias|circle|departure_?time|arrival_?time)\b/i
+  const rowTextPattern = /\b(?:origin|place_?id|lat_?lng|latitude|longitude|text_?query|address|waypoint|departure_?time|arrival_?time|location_?restriction|location_?bias)\b|not a valid place|cannot be routed|invalid waypoint|too far|outside.*range|7 days|100 days/i
+  const isStationDestError = context.step === 'station_access'
+    && (fieldNames.some(name => /(?:^|\.)destination\b/i.test(name)) || /\bdestination\b/i.test(lower))
+
+  if (isStationDestError || fieldNames.some(name => rowFieldPattern.test(name)) || rowTextPattern.test(combined)) {
+    const isOriginIssue = context.step === 'origin_lookup'
+      || fieldNames.some(name => /(?:origin|text_?query|address|lat_?lng|latitude|longitude)/i.test(name))
+      || /\b(?:origin|text_?query|address|lat_?lng|latitude|longitude)\b/i.test(lower)
+    return {
+      scope: 'row_data',
+      code: 'GOOGLE_ROW_BAD_REQUEST',
+      errorType: 'row_data',
+      rowAuditStatus: isOriginIssue ? 'MISSING_ORIGIN' : 'UNVERIFIED_SERVICE',
+    }
+  }
+
+  return {
+    scope: 'batch_config',
+    code: 'GOOGLE_BAD_REQUEST',
+    errorType: 'api_config',
+    rowAuditStatus: '',
+  }
 }
 
 function detectGoogleApi(url) {
@@ -105,8 +188,10 @@ function buildCloudConsoleHint(api, errorReasons, rawMessage = '') {
   return details.join(' ')
 }
 
-async function requestGoogle(fetcher, url, options) {
+async function requestGoogle(fetcher, url, options, context = {}) {
   const api = detectGoogleApi(url)
+  const sentModes = Array.isArray(context.sentModes) ? [...context.sentModes] : []
+  const testedId = context.rowId || ''
   const response = await fetcher(url, {...options, signal: AbortSignal.timeout(25000), cache: 'no-store'})
   const contentType = response.headers?.get?.('content-type') || ''
   const rawText = await response.text()
@@ -119,6 +204,8 @@ async function requestGoogle(fetcher, url, options) {
       api,
       upstreamStatus: response.status,
       errorType: 'api_config',
+      sentModes,
+      testedId,
     })
   }
   if (!data || typeof data !== 'object') {
@@ -126,10 +213,13 @@ async function requestGoogle(fetcher, url, options) {
       api,
       upstreamStatus: response.status,
       errorType: 'api_config',
+      sentModes,
+      testedId,
     })
   }
   const code = data.status || data.error?.status
   const rawMessage = data.error?.message || data.error_message || ''
+  const sanitizedMessage = sanitizeGoogleMessage(rawMessage, context.sensitiveValues)
   const errorReasons = Array.isArray(data.error?.details)
     ? data.error.details.map(item => item?.reason).filter(Boolean)
     : []
@@ -138,6 +228,9 @@ async function requestGoogle(fetcher, url, options) {
       api,
       upstreamStatus: response.status,
       errorType: 'quota',
+      googleMessage: sanitizedMessage,
+      sentModes,
+      testedId,
       cloudConsoleHint: `Buka Google Cloud Console → APIs & Services → Enabled APIs & services → ${api} → Quotas & System Limits, serta Google Cloud Console → Billing.`,
     })
   }
@@ -145,7 +238,8 @@ async function requestGoogle(fetcher, url, options) {
     || ['REQUEST_DENIED', 'PERMISSION_DENIED', 'UNAUTHENTICATED'].includes(code)
     || errorReasons.includes('API_KEY_INVALID')
     || errorReasons.includes('API_KEY_SERVICE_BLOCKED')
-    || errorReasons.includes('API_KEY_HTTP_REFERRER_BLOCKED')) {
+    || errorReasons.includes('API_KEY_HTTP_REFERRER_BLOCKED')
+    || /api key not valid/i.test(rawMessage)) {
     const cloudConsoleHint = buildCloudConsoleHint(api, errorReasons, rawMessage)
     const apiHint = api === 'Places API (New)'
       ? 'Google Maps menolak akses Places API (New). Pastikan Places API (New) aktif di proyek Google Cloud, serta periksa pembatasan key dan billing.'
@@ -154,14 +248,64 @@ async function requestGoogle(fetcher, url, options) {
       api,
       upstreamStatus: response.status === 200 ? 403 : response.status,
       errorType: 'api_config',
+      googleMessage: sanitizedMessage,
+      sentModes,
+      testedId,
       cloudConsoleHint,
     })
   }
+  if (response.status === 400 || code === 'INVALID_ARGUMENT' || code === 'INVALID_REQUEST') {
+    const classified = classifyGoogle400(data, rawMessage, context)
+    if (classified.scope === 'row_data') {
+      const reason = sanitizedMessage
+        ? `Data baris tidak dapat diproses oleh ${api} (HTTP 400): ${sanitizedMessage}`
+        : `Data baris tidak dapat diproses oleh ${api} (HTTP 400). Periksa koordinat, alamat, atau stasiun baris ini.`
+      throw googleError(400, reason, classified.code, {
+        api,
+        upstreamStatus: response.status === 200 ? 400 : response.status,
+        errorType: classified.errorType,
+        rowAuditStatus: classified.rowAuditStatus,
+        googleMessage: sanitizedMessage,
+        sentModes,
+        testedId,
+      })
+    }
+    if (classified.scope === 'batch_mapping') {
+      const reason = sanitizedMessage
+        ? `Pemetaan permintaan ${api} ditolak (HTTP 400). Batch dijeda sampai pemetaan diperbaiki. Pesan Google: ${sanitizedMessage}`
+        : `Pemetaan permintaan ${api} ditolak (HTTP 400). Batch dijeda sampai pemetaan diperbaiki.`
+      throw googleError(422, reason, classified.code, {
+        api,
+        upstreamStatus: response.status === 200 ? 400 : response.status,
+        errorType: classified.errorType,
+        googleMessage: sanitizedMessage,
+        sentModes,
+        testedId,
+      })
+    }
+    const reason = sanitizedMessage
+      ? `Permintaan ke Google Maps (${api}) ditolak (HTTP 400). Batch dijeda. Pesan Google: ${sanitizedMessage}`
+      : `Permintaan ke Google Maps (${api}) ditolak (HTTP 400). Batch dijeda. Periksa pengaturan skenario dan API.`
+    throw googleError(422, reason, classified.code, {
+      api,
+      upstreamStatus: response.status === 200 ? 400 : response.status,
+      errorType: classified.errorType,
+      googleMessage: sanitizedMessage,
+      sentModes,
+      testedId,
+    })
+  }
   if (!response.ok || (code && !['OK', 'ZERO_RESULTS'].includes(code))) {
-    throw googleError(502, `Google Maps (${api}) gagal memproses permintaan (HTTP ${response.status}). Periksa pengaturan API dan coba lagi.`, 'GOOGLE_UNAVAILABLE', {
+    const reason = sanitizedMessage
+      ? `Google Maps (${api}) gagal memproses permintaan (HTTP ${response.status}): ${sanitizedMessage}`
+      : `Google Maps (${api}) gagal memproses permintaan (HTTP ${response.status}). Periksa pengaturan API dan coba lagi.`
+    throw googleError(502, reason, 'GOOGLE_UNAVAILABLE', {
       api,
       upstreamStatus: response.status,
       errorType: 'api_config',
+      googleMessage: sanitizedMessage,
+      sentModes,
+      testedId,
     })
   }
   return data
@@ -260,7 +404,18 @@ export function decodePolyline(encoded) {
   return points
 }
 
-function computeRoutes(fetcher, key, body) {
+function recordSentMode(trace, body) {
+  if (!trace || !Array.isArray(trace.sentModes) || !body?.travelMode) return
+  const label = body.travelMode === 'TRANSIT'
+    ? (Array.isArray(body.transitPreferences?.allowedTravelModes) && body.transitPreferences.allowedTravelModes.length
+      ? `TRANSIT [${body.transitPreferences.allowedTravelModes.join(', ')}]`
+      : 'TRANSIT [ALL]')
+    : body.travelMode
+  if (!trace.sentModes.includes(label)) trace.sentModes.push(label)
+}
+
+function computeRoutes(fetcher, key, body, trace = null, step = '') {
+  recordSentMode(trace, body)
   return requestGoogle(fetcher, 'https://routes.googleapis.com/directions/v2:computeRoutes', {
     method: 'POST',
     headers: {
@@ -270,68 +425,166 @@ function computeRoutes(fetcher, key, body) {
       'X-Goog-Maps-Solution-ID': SOLUTION_ID,
     },
     body: JSON.stringify(body),
-  })
+  }, {...(trace || {}), step})
 }
 
-async function geocodeAddress(fetcher, key, address) {
+async function geocodeAddress(fetcher, key, address, trace = null, step = 'origin_lookup') {
   const url = new URL('https://maps.googleapis.com/maps/api/geocode/json')
   url.search = new URLSearchParams({address, components: 'country:ID', language: 'id', key})
-  const {results = []} = await requestGoogle(fetcher, url, {})
+  const {results = []} = await requestGoogle(fetcher, url, {}, {...(trace || {}), step})
   return results
 }
 
-async function resolveOriginViaPlacesText(fetcher, key, query) {
+const originPlaceFields = 'places.id,places.displayName,places.formattedAddress,places.location,places.types'
+
+function inferAdministrativeProxyQuery(query = '', originCity = '') {
+  const raw = String(query || '').trim()
+  const city = String(originCity || '').trim()
+  const kecMatch = raw.match(/\b[Kk]ecamatan\s+([\p{L} -]+?)(?=\s+(?:dan\s+)?(?:[Kk]abupaten|[Kk]ota)\s|,|$)/u)
+  const kec = kecMatch?.[1]?.trim() || ''
+  const muniMatch = raw.match(/\b([Kk]abupaten|[Kk]ota)\s+([\p{L} -]+?)(?=,|$)/u)
+  const dkiMatch = raw.match(/\b((?:dki\s+)?jakarta(?:\s+(?:barat|pusat|selatan|utara|timur))?)\b/i)
+  const explicitCity = muniMatch?.[0]
+    || dkiMatch?.[1]
+    || (/^(?:kota|kabupaten)\s+/i.test(city) || /^(?:dki\s+)?jakarta(?:\s+(?:barat|pusat|selatan|utara|timur))?$/i.test(city) ? city : '')
+
+  if (!explicitCity) return ''
+  const proxy = [kec ? 'Kecamatan ' + kec : '', explicitCity, 'Indonesia'].filter(Boolean).join(', ')
+  if (normalize(proxy) === normalize(raw) || normalize(proxy.replace(/, indonesia$/i, '')) === normalize(raw)) {
+    return ''
+  }
+  return proxy
+}
+
+function cityTokens(originCity = '', query = '') {
+  const source = originCity || query.split(',').slice(1).join(' ')
+  return normalize(source)
+    .replace(/\b(?:kota|kabupaten|kecamatan|kelurahan|provinsi|indonesia|dki)\b/g, ' ')
+    .split(/[\s,/-]+/)
+    .filter(token => token.length >= 3)
+}
+
+function inferCityFromText(originCity = '', query = '') {
+  if (originCity) return originCity
+  const raw = String(query || '')
+  const dki = raw.match(/\b((?:dki\s+)?jakarta(?:\s+(?:barat|pusat|selatan|utara|timur))?)\b/i)
+  if (dki) return dki[1]
+  const muni = raw.match(/\b((?:kota|kabupaten)\s+[\p{L} -]+?)(?=,|$)/iu)
+  if (muni) return muni[1].trim()
+  if (/\b(?:depok|bekasi|bogor|tangerang|serang|karawang|bandung)\b/i.test(raw)) {
+    return raw.match(/\b(depok|bekasi|bogor|tangerang|serang|karawang|bandung)\b/i)[1]
+  }
+  return ''
+}
+
+async function resolveOriginViaPlacesText(fetcher, key, query, originCity = '', trace = null) {
+  const searchQuery = originCity && !normalize(query).includes(normalize(originCity))
+    ? `${query}, ${originCity}`
+    : query
   const textData = await requestGoogle(fetcher, 'https://places.googleapis.com/v1/places:searchText', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'X-Goog-Api-Key': key,
-      'X-Goog-FieldMask': placeFields,
+      'X-Goog-FieldMask': originPlaceFields,
       'X-Goog-Maps-Solution-ID': SOLUTION_ID,
     },
     body: JSON.stringify({
-      textQuery: query,
-      pageSize: 3,
+      textQuery: searchQuery,
+      pageSize: 5,
       languageCode: 'id',
       regionCode: 'ID',
     }),
-  })
-  const places = (textData.places || []).map(normalizePlace).filter(place => place && place.point)
+  }, {...(trace || {}), step: 'origin_lookup'})
+  const rawPlaces = Array.isArray(textData.places) ? textData.places : []
+  const places = rawPlaces.map(place => {
+    const normalized = normalizePlace(place)
+    return normalized ? {...normalized, formattedAddress: place?.formattedAddress || ''} : null
+  }).filter(place => place && place.point)
   if (!places.length) return {reviewReason: 'Titik asal belum tersedia: lokasi asal tidak ditemukan di Google Maps.'}
-  const coreQuery = query.split(',')[0].trim().toLowerCase()
-  const exactMatches = places.filter(place => place.name.toLowerCase().includes(coreQuery) || coreQuery.includes(place.name.toLowerCase()))
-  const chosen = places.length === 1 ? places[0] : (exactMatches.length === 1 ? exactMatches[0] : null)
+
+  const coreQuery = normalize(query.split(',')[0])
+  const regionTokens = cityTokens(originCity, query)
+  const matchesName = place => {
+    const name = normalize(place.name)
+    return Boolean(coreQuery && (name.includes(coreQuery) || coreQuery.includes(name)))
+  }
+  const matchesRegion = place => {
+    if (!regionTokens.length) return true
+    const haystack = normalize(`${place.name} ${place.formattedAddress}`)
+    return regionTokens.some(token => haystack.includes(token))
+  }
+
+  const exactNameAndRegion = places.filter(place => matchesName(place) && matchesRegion(place))
+  const regionOnly = regionTokens.length ? places.filter(matchesRegion) : []
+  const exactNameOnly = places.filter(matchesName)
+  const chosen = places.length === 1 && matchesRegion(places[0])
+    ? places[0]
+    : exactNameAndRegion.length === 1
+      ? exactNameAndRegion[0]
+      : exactNameOnly.length === 1 && !regionTokens.length
+        ? exactNameOnly[0]
+        : regionOnly.length === 1 && exactNameAndRegion.length === 0 && places.length <= 3
+          ? regionOnly[0]
+          : null
+
   if (!chosen) {
-    return {reviewReason: 'Titik asal belum tersedia: pencarian nama lokasi menghasilkan beberapa kandidat ambigu. Impor koordinat proxy untuk kepastian.'}
+    return {reviewReason: 'Titik asal belum tersedia: pencarian nama lokasi menghasilkan beberapa kandidat ambigu. Konfirmasi wilayah atau impor koordinat proxy.'}
   }
   return {
     point: chosen.point,
     waypoint: chosen.id ? {placeId: chosen.id} : waypoint(chosen.point),
     label: query || chosen.name,
+    resolvedBy: 'PLACES_TEXT',
+    proxyEstimated: true,
+    originAssumption: 'Koordinat asal diselesaikan melalui Places Text Search berdasarkan kecocokan nama dan wilayah.',
   }
 }
 
-async function resolveOriginFromText(fetcher, key, query) {
+async function resolveOriginFromText(fetcher, key, query, originCity = '', trace = null) {
+  let geocodeAccessBlocked = false
+  let geocodeError = null
+  const regionTokens = cityTokens(originCity, query)
+
   try {
-    const geocoded = await geocodeAddress(fetcher, key, query)
-    if (geocoded.length !== 1 || geocoded[0].partial_match || !geocoded[0].place_id) {
-      return {reviewReason: 'Titik asal belum tersedia: lokasi asal tidak ditemukan dengan yakin dari nama/alamat. Gunakan nama dan kota yang lebih spesifik, atau impor koordinat.'}
+    const geocoded = await geocodeAddress(fetcher, key, query, trace, 'origin_lookup')
+    let matched = null
+    if (geocoded.length === 1 && !geocoded[0].partial_match && geocoded[0].place_id) {
+      matched = geocoded[0]
+    } else if (geocoded.length > 1 && regionTokens.length) {
+      const regionMatched = geocoded.filter(item => {
+        if (!item?.place_id || item.partial_match) return false
+        const addr = normalize(item.formatted_address || '')
+        return Boolean(addr && regionTokens.some(token => addr.includes(token)))
+      })
+      if (regionMatched.length === 1) matched = regionMatched[0]
     }
-    const point = readPoint(geocoded[0].geometry?.location?.lat, geocoded[0].geometry?.location?.lng)
-    if (!point) {
-      return {reviewReason: 'Titik asal belum tersedia: koordinat titik asal kosong dari hasil pencarian lokasi.'}
-    }
-    return {
-      point,
-      waypoint: {placeId: geocoded[0].place_id},
-      label: query || geocoded[0].formatted_address || 'Titik asal proxy',
+    if (matched) {
+      const point = readPoint(matched.geometry?.location?.lat, matched.geometry?.location?.lng)
+      if (point) {
+        return {
+          point,
+          waypoint: {placeId: matched.place_id},
+          label: query || matched.formatted_address || 'Titik asal proxy',
+          resolvedBy: 'GEOCODING',
+        }
+      }
     }
   } catch (error) {
     if (error?.code !== 'GOOGLE_ACCESS') throw error
-    try {
-      return await resolveOriginViaPlacesText(fetcher, key, query)
-    } catch (placesError) {
-      if (placesError?.code === 'GOOGLE_ACCESS') {
+    geocodeAccessBlocked = true
+    geocodeError = error
+  }
+
+  // Step 2: Fallback to Places Text Search when Geocoding is empty, ambiguous, partial_match, or 403
+  let placesAccessBlocked = false
+  try {
+    const placesResult = await resolveOriginViaPlacesText(fetcher, key, query, originCity, trace)
+    if (placesResult.point) return placesResult
+  } catch (placesError) {
+    if (placesError?.code === 'GOOGLE_ACCESS') {
+      placesAccessBlocked = true
+      if (geocodeAccessBlocked) {
         throw googleError(
           403,
           'Geocoding API dan Places API (New) menolak akses saat mencari titik asal teks. Aktifkan salah satu API tersebut atau impor koordinat asal.',
@@ -340,13 +593,62 @@ async function resolveOriginFromText(fetcher, key, query) {
             api: 'Geocoding API & Places API (New)',
             upstreamStatus: 403,
             errorType: 'api_config',
+            googleMessage: placesError.googleMessage || geocodeError?.googleMessage || '',
+            sentModes: trace?.sentModes || [],
+            testedId: trace?.rowId || '',
             cloudConsoleHint: 'Buka Google Cloud Console → APIs & Services → Enabled APIs & services dan aktifkan Geocoding API (atau Places API (New)), lalu cek pembatasan key di Credentials dan Billing.',
           },
         )
       }
+    } else {
       throw placesError
     }
   }
+
+  // Step 3: Verifiable administrative proxy fallback when exact address failed but Kecamatan/Kota/Kabupaten is explicit
+  const adminProxyQuery = inferAdministrativeProxyQuery(query, originCity)
+  if (adminProxyQuery) {
+    if (!geocodeAccessBlocked) {
+      try {
+        const proxyGeo = await geocodeAddress(fetcher, key, adminProxyQuery, trace, 'origin_admin_proxy')
+        if (proxyGeo.length === 1) {
+          const point = readPoint(proxyGeo[0].geometry?.location?.lat, proxyGeo[0].geometry?.location?.lng)
+          if (point) {
+            return {
+              point,
+              waypoint: proxyGeo[0].place_id ? {placeId: proxyGeo[0].place_id} : waypoint(point),
+              label: adminProxyQuery,
+              resolvedBy: 'ADMIN_PROXY',
+              proxyEstimated: true,
+              originPrecision: 'ADMINISTRATIVE_CENTER_PROXY',
+              originAssumption: 'Estimasi berbasis proxy: alamat persis tidak ditemukan, menggunakan titik wakil wilayah administratif yang terverifikasi.',
+            }
+          }
+        }
+      } catch (error) {
+        if (error?.code !== 'GOOGLE_ACCESS') throw error
+      }
+    }
+    if (!placesAccessBlocked) {
+      try {
+        const proxyPlace = await resolveOriginViaPlacesText(fetcher, key, adminProxyQuery, originCity, trace)
+        if (proxyPlace.point) {
+          return {
+            ...proxyPlace,
+            label: adminProxyQuery,
+            resolvedBy: 'ADMIN_PROXY',
+            proxyEstimated: true,
+            originPrecision: 'ADMINISTRATIVE_CENTER_PROXY',
+            originAssumption: 'Estimasi berbasis proxy: alamat persis tidak ditemukan, menggunakan titik wakil wilayah administratif yang terverifikasi.',
+          }
+        }
+      } catch (error) {
+        if (error?.code !== 'GOOGLE_ACCESS') throw error
+      }
+    }
+  }
+
+  return {reviewReason: 'Titik asal belum tersedia: lokasi asal tidak ditemukan dengan yakin dari Geocoding maupun Places Text Search. Konfirmasi wilayah atau impor koordinat proxy.'}
 }
 
 function normalizePlace(place) {
@@ -378,7 +680,7 @@ function dedupeStations(list, originPoint = null) {
   return unique
 }
 
-async function discoverStationsViaTransitRoutes(fetcher, key, originWaypoint, destination, primaryTransit, departure) {
+async function discoverStationsViaTransitRoutes(fetcher, key, originWaypoint, destination, primaryTransit, departure, trace = null) {
   const {routes = []} = await computeRoutes(fetcher, key, {
     origin: originWaypoint,
     destination: waypoint(destination),
@@ -388,9 +690,9 @@ async function discoverStationsViaTransitRoutes(fetcher, key, originWaypoint, de
     languageCode: 'id',
     regionCode: 'ID',
     transitPreferences: {
-      allowedTravelModes: [transitModes[primaryTransit] || 'BUS'],
+      allowedTravelModes: buildAllowedTravelModes([primaryTransit]),
     },
-  })
+  }, trace, 'station_discovery')
   const discovered = []
   for (const route of routes) {
     const steps = (route.legs || []).flatMap(leg => leg.steps || [])
@@ -411,7 +713,7 @@ async function discoverStationsViaTransitRoutes(fetcher, key, originWaypoint, de
   return dedupeStations(discovered).slice(0, MAX_STATION_CANDIDATES)
 }
 
-async function searchNearbyStations(fetcher, key, originPoint, originWaypoint, destination, primaryTransit, departure) {
+async function searchNearbyStations(fetcher, key, originPoint, originWaypoint, destination, primaryTransit, departure, trace = null) {
   const types = stationTypes[primaryTransit] || ['train_station']
   const runNearby = async radius => {
     const data = await requestGoogle(fetcher, 'https://places.googleapis.com/v1/places:searchNearby', {
@@ -435,7 +737,7 @@ async function searchNearbyStations(fetcher, key, originPoint, originWaypoint, d
           },
         },
       }),
-    })
+    }, {...(trace || {}), step: 'station_nearby'})
     return (data.places || []).map(normalizePlace).filter(Boolean)
   }
 
@@ -464,7 +766,7 @@ async function searchNearbyStations(fetcher, key, originPoint, originWaypoint, d
             },
           },
         }),
-      })
+      }, {...(trace || {}), step: 'station_nearby'})
       candidates = dedupeStations((tjText.places || []).map(normalizePlace).filter(Boolean), originPoint)
     }
     if (candidates.length < 3) {
@@ -497,7 +799,7 @@ async function searchNearbyStations(fetcher, key, originPoint, originWaypoint, d
             },
           },
         }),
-      })
+      }, {...(trace || {}), step: 'station_nearby'})
       candidates = dedupeStations((textData.places || []).map(normalizePlace).filter(Boolean), originPoint)
     }
     if (candidates.length) return candidates.slice(0, MAX_STATION_CANDIDATES)
@@ -506,12 +808,12 @@ async function searchNearbyStations(fetcher, key, originPoint, originWaypoint, d
   }
 
   return dedupeStations(
-    await discoverStationsViaTransitRoutes(fetcher, key, originWaypoint, destination, primaryTransit, departure),
+    await discoverStationsViaTransitRoutes(fetcher, key, originWaypoint, destination, primaryTransit, departure, trace),
     originPoint,
   ).slice(0, MAX_STATION_CANDIDATES)
 }
 
-async function resolveRecordedStation(fetcher, key, stationName, originPoint, primaryTransit) {
+async function resolveRecordedStation(fetcher, key, stationName, originPoint, primaryTransit, trace = null) {
   const query = RAIL_MODES.has(primaryTransit) && !/\bstasiun\b/i.test(stationName)
     ? `Stasiun ${stationName}`
     : (primaryTransit === 'TJ' && !/\bhalte\b/i.test(stationName) ? `Halte TransJakarta ${stationName}` : stationName)
@@ -536,13 +838,13 @@ async function resolveRecordedStation(fetcher, key, stationName, originPoint, pr
           },
         },
       }),
-    })
+    }, {...(trace || {}), step: 'station_lookup'})
     const places = (textData.places || []).map(normalizePlace).filter(Boolean)
     if (places.length) return places[0]
   } catch (error) {
     if (error?.code !== 'GOOGLE_ACCESS') throw error
   }
-  const geocoded = await geocodeAddress(fetcher, key, query)
+  const geocoded = await geocodeAddress(fetcher, key, query, trace, 'station_lookup')
   if (geocoded.length) {
     const point = readPoint(geocoded[0].geometry?.location?.lat, geocoded[0].geometry?.location?.lng)
     if (point || geocoded[0].place_id) {
@@ -609,6 +911,8 @@ function collapseConsecutiveNonTransit(rawLegs) {
         basis: leg.isTransit ? 'OBSERVED' : 'ROAD_NETWORK',
         distanceSource: leg.distanceSource || 'Google Routes API',
         verifiedOperator: leg.verifiedOperator ?? true,
+        ...(leg.transferTimingConflict ? {transferTimingConflict: true} : {}),
+        ...(leg.rescheduledTransfer ? {rescheduledTransfer: true} : {}),
         stepsCollapsed: 1,
       })
     }
@@ -636,6 +940,8 @@ function buildAuditFields({
   legs,
   distanceSource,
   observedCandidateMeters = null,
+  observedCandidateOperators = [],
+  partialMeters = null,
   missingSegments = [],
   segmentStates = [],
 }) {
@@ -647,7 +953,9 @@ function buildAuditFields({
     ...(modePlan.assumesRideHailingMotor ? {modeAssumption: 'Ride-hailing tanpa mobil yang disebutkan dipetakan ke sepeda motor.'} : {}),
     foundModes: describeFoundModes(legs),
     distanceSource,
+    ...(Number.isFinite(partialMeters) ? {partialMeters} : {}),
     ...(Number.isFinite(observedCandidateMeters) ? {observedCandidateMeters} : {}),
+    ...(observedCandidateOperators.length ? {observedCandidateOperators} : {}),
     ...(missingSegments.length ? {missingSegments} : {}),
     ...(segmentStates.length ? {segmentStates} : {}),
   }
@@ -875,9 +1183,37 @@ function routeDistance(route) {
 
 // A Google transit route may omit a transfer walk's measurement. Reconstruct the
 // whole transfer from the preceding alighting point to the next boarding point.
-async function repairTransferWalks(steps, fetcher, key) {
+// If the walking duration causes the connecting transit departure to be missed,
+// search for the next connecting departure starting after walk arrival.
+async function repairTransferWalks(steps, fetcher, key, trace = null, options = {}) {
+  const {originPoint = null, destination = null, expectedTransit = [], expectedBus = [], requiresBrt = false, depth = 0} = options
   const output = []
-  for (let i = 0; i < steps.length; i++) {
+
+  // Repair leading walk if its network distance is missing
+  let startIndex = 0
+  const firstTransitIdx = steps.findIndex(step => step.isTransit)
+  if (firstTransitIdx > 0) {
+    const leadingWalks = steps.slice(0, firstTransitIdx)
+    const firstTransit = steps[firstTransitIdx]
+    if (leadingWalks.every(step => step.mode === 'WALK') && leadingWalks.some(step => !Number.isFinite(step.meters)) && originPoint && firstTransit?.departurePoint) {
+      const leadWalk = await computeLastMileWalk(fetcher, key, originPoint, firstTransit.departurePoint, [], leadingWalks[0]?.start ?? null, 'WALK', trace)
+      output.push({
+        isTransit: false,
+        mode: 'WALK',
+        from: 'Titik asal',
+        to: firstTransit.from || 'Halte / stasiun naik',
+        meters: leadWalk.walkMeters,
+        seconds: leadWalk.walkSeconds,
+        points: leadWalk.walkPoints,
+        start: leadWalk.walkStartMs,
+        end: leadWalk.walkEndMs,
+        distanceSource: 'Google Routes API (jalan kaki akses awal)',
+      })
+      startIndex = firstTransitIdx
+    }
+  }
+
+  for (let i = startIndex; i < steps.length; i++) {
     const previous = steps[i]
     output.push(previous)
     if (!previous.isTransit) continue
@@ -885,16 +1221,93 @@ async function repairTransferWalks(steps, fetcher, key) {
     while (steps[nextIndex]?.mode === 'WALK') nextIndex++
     const next = steps[nextIndex]
     const walks = steps.slice(i + 1, nextIndex)
+
+    // Repair trailing walk after final transit leg if its distance is missing
+    if (!next && walks.length && walks.some(step => !Number.isFinite(step.meters)) && previous.arrivalPoint && destination) {
+      const tailWalk = await computeLastMileWalk(fetcher, key, previous.arrivalPoint, destination, [], previous.end, 'WALK', trace)
+      output.push({
+        isTransit: false,
+        mode: 'WALK',
+        from: previous.to || 'Halte / stasiun turun',
+        to: destinationLabel(destination),
+        meters: tailWalk.walkMeters,
+        seconds: tailWalk.walkSeconds,
+        points: tailWalk.walkPoints,
+        start: tailWalk.walkStartMs,
+        end: tailWalk.walkEndMs,
+        distanceSource: 'Google Routes API (jalan kaki akses akhir)',
+      })
+      i = nextIndex - 1
+      continue
+    }
+
     if (!next?.isTransit || (walks.length && walks.every(step => Number.isFinite(step.meters)))) continue
     const from = previous.arrivalPoint
     const to = next.departurePoint
     if (!walks.length && (!from || !to || haversineMeters(from, to) === 0)) continue
-    const walk = await computeLastMileWalk(fetcher, key, from && to ? from : null, to, [], previous.end)
+    const walk = await computeLastMileWalk(fetcher, key, from && to ? from : null, to, [], previous.end, 'WALK', trace)
+    const missedConnection = Number.isFinite(walk.walkEndMs) && Number.isFinite(next.start) && walk.walkEndMs > next.start
+
+    if (missedConnection && to && destination && depth < 2) {
+      const remainingExpected = (() => {
+        const idx = expectedTransit.findIndex(exp => operatorMatchesExpected(next.mode, exp))
+        if (idx >= 0) return expectedTransit.slice(idx)
+        const tailModes = steps.slice(nextIndex).filter(s => s.isTransit).map(s => s.mode)
+        return tailModes.length ? tailModes.filter((m, idx2, arr) => idx2 === 0 || m !== arr[idx2 - 1]) : [next.mode]
+      })()
+      const nextDepartureIso = new Date(walk.walkEndMs).toISOString()
+      const {routes: nextRoutes = []} = await computeRoutes(fetcher, key, {
+        origin: waypoint(to),
+        destination: waypoint(destination),
+        travelMode: 'TRANSIT',
+        departureTime: nextDepartureIso,
+        computeAlternativeRoutes: true,
+        languageCode: 'id',
+        regionCode: 'ID',
+        transitPreferences: {
+          allowedTravelModes: buildAllowedTravelModes(remainingExpected),
+        },
+      }, trace, 'transfer_reschedule')
+      const rescheduledMatch = nextRoutes
+        .map(route => inspectTransitRoute(route, remainingExpected, expectedBus, requiresBrt, walk.walkEndMs, remainingExpected[0]))
+        .find(inspected => {
+          const firstBoard = inspected.parsedSteps.find(s => s.isTransit)?.start
+          const departsAfterWalk = !Number.isFinite(firstBoard) || firstBoard >= walk.walkEndMs
+          return departsAfterWalk && (inspected.matches || inspected.matchesInOrder || inspected.hasPrimary)
+        })
+      if (rescheduledMatch) {
+        output.push({
+          isTransit: false,
+          mode: 'WALK',
+          from: previous.to,
+          to: next.from,
+          meters: walk.walkMeters,
+          seconds: walk.walkSeconds,
+          points: walk.walkPoints,
+          start: walk.walkStartMs,
+          end: walk.walkEndMs,
+          transferTimingConflict: false,
+          rescheduledTransfer: true,
+          distanceSource: 'Google Routes API (jalan kaki transfer · sambungan dijadwalkan ulang)',
+        })
+        const repairedTail = await repairTransferWalks(rescheduledMatch.parsedSteps, fetcher, key, trace, {
+          originPoint: to,
+          destination,
+          expectedTransit: remainingExpected,
+          expectedBus,
+          requiresBrt,
+          depth: depth + 1,
+        })
+        output.push(...repairedTail)
+        break
+      }
+    }
+
     output.push({
       isTransit: false, mode: 'WALK', from: previous.to, to: next.from,
       meters: walk.walkMeters, seconds: walk.walkSeconds, points: walk.walkPoints,
       start: walk.walkStartMs, end: walk.walkEndMs,
-      transferTimingConflict: Number.isFinite(walk.walkEndMs) && Number.isFinite(next.start) && walk.walkEndMs > next.start,
+      transferTimingConflict: missedConnection,
       distanceSource: 'Google Routes API (jalan kaki transfer)',
     })
     i = nextIndex - 1
@@ -902,7 +1315,7 @@ async function repairTransferWalks(steps, fetcher, key) {
   return output
 }
 
-async function computeLastMileWalk(fetcher, key, alightingPoint, destination, trailingSteps, lastTransitEndMs, mode = 'WALK') {
+async function computeLastMileWalk(fetcher, key, alightingPoint, destination, trailingSteps, lastTransitEndMs, mode = 'WALK', trace = null) {
   let walkMeters = null
   let walkSeconds = null
   let walkPoints = []
@@ -913,7 +1326,7 @@ async function computeLastMileWalk(fetcher, key, alightingPoint, destination, tr
       travelMode: roadModes[mode],
       languageCode: 'id',
       regionCode: 'ID',
-    })
+    }, trace, 'last_mile')
     const walkRoute = routes[0]
     if (walkRoute) {
       walkMeters = routeDistance(walkRoute)
@@ -935,7 +1348,7 @@ async function computeLastMileWalk(fetcher, key, alightingPoint, destination, tr
   return {walkMeters, walkSeconds, walkPoints, walkStartMs, walkEndMs}
 }
 
-async function tryConnectingTransitLeg(fetcher, key, fromPoint, destination, targetMode, startMs, expectedBus = [], requiresBrt = false) {
+async function tryConnectingTransitLeg(fetcher, key, fromPoint, destination, targetMode, startMs, expectedBus = [], requiresBrt = false, trace = null) {
   if (!fromPoint || !targetMode) return null
   const {routes = []} = await computeRoutes(fetcher, key, {
     origin: waypoint(fromPoint),
@@ -946,14 +1359,14 @@ async function tryConnectingTransitLeg(fetcher, key, fromPoint, destination, tar
     languageCode: 'id',
     regionCode: 'ID',
     transitPreferences: {
-      allowedTravelModes: [transitModes[targetMode] || 'BUS'],
+      allowedTravelModes: buildAllowedTravelModes([targetMode]),
     },
-  })
+  }, trace, 'connecting_transit')
   return routes.map(route => inspectTransitRoute(route, [targetMode], expectedBus, requiresBrt, startMs, targetMode))
     .find(inspected => inspected.matches) ?? null
 }
 
-async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, transitList, modePlan) {
+async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, transitList, modePlan, trace = null) {
   const departureMs = Date.parse(input.departure)
   if (departureMs < now - 7 * day || departureMs > now + 100 * day) {
     return review('Tanggal transit di luar cakupan Google, yaitu 7 hari ke belakang sampai 100 hari ke depan.', {
@@ -964,12 +1377,14 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
   let originPoint = input.origin
   let originWaypoint = originPoint ? waypoint(originPoint) : null
   let originLabel = input.query || 'Titik asal proxy'
-  const proxyEstimated = !input.origin
+  let resolvedOriginAssumption = ''
+  let resolvedPrecision = input.originPrecision || ''
+  let proxyEstimated = !input.origin
     || Boolean(input.query && !input.originPrecision)
     || /PROXY|DISTRICT_AREA|LOCALITY_TEXT|RESPONDENT_ADDRESS_TEXT|TIDAK_DIISI/i.test(input.originPrecision)
 
   if (!originPoint) {
-    const resolvedOrigin = await resolveOriginFromText(fetcher, key, input.query)
+    const resolvedOrigin = await resolveOriginFromText(fetcher, key, input.query, input.originCity, trace)
     if (resolvedOrigin.reviewReason) {
       return review(resolvedOrigin.reviewReason, {
         ...buildAuditFields({auditStatus: 'MISSING_ORIGIN', modePlan, legs: [], distanceSource: 'Belum tersedia'}),
@@ -978,12 +1393,15 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
     originPoint = resolvedOrigin.point
     originWaypoint = resolvedOrigin.waypoint
     originLabel = resolvedOrigin.label
+    if (resolvedOrigin.proxyEstimated) proxyEstimated = true
+    if (resolvedOrigin.originPrecision) resolvedPrecision = resolvedOrigin.originPrecision
+    if (resolvedOrigin.originAssumption) resolvedOriginAssumption = resolvedOrigin.originAssumption
   }
   const proxyOrigin = {
     label: originLabel,
     lat: originPoint.lat,
     lon: originPoint.lon,
-    precision: input.originPrecision || '',
+    precision: resolvedPrecision,
     isProxy: proxyEstimated,
   }
 
@@ -998,7 +1416,7 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
     if (input.boardingPoint) {
       candidates = [{id: '', name: input.boardingStation || 'Stasiun tercatat', point: input.boardingPoint, types: []}]
     } else {
-      const resolved = await resolveRecordedStation(fetcher, key, input.boardingStation, originPoint, primaryTransit)
+      const resolved = await resolveRecordedStation(fetcher, key, input.boardingStation, originPoint, primaryTransit, trace)
       if (!resolved) {
         return review(`Stasiun/halte keberangkatan tercatat (${input.boardingStation}) tidak ditemukan di Google Maps.`, {
           source: 'Google Maps',
@@ -1013,7 +1431,7 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
       candidates = [resolved]
     }
   } else {
-    candidates = await searchNearbyStations(fetcher, key, originPoint, originWaypoint, input.destination, primaryTransit, input.departure)
+    candidates = await searchNearbyStations(fetcher, key, originPoint, originWaypoint, input.destination, primaryTransit, input.departure, trace)
     if (!candidates.length) {
       return review(`Tidak ditemukan kandidat stasiun/halte ${MODES[primaryTransit] || primaryTransit} di sekitar titik asal.`, {
         source: 'Google Maps',
@@ -1037,7 +1455,7 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
       travelMode: roadModes[roadMode],
       languageCode: 'id',
       regionCode: 'ID',
-    })
+    }, trace, 'station_access')
     const route = routes[0]
     if (!route) continue
     const roadSeconds = seconds(route.duration)
@@ -1087,9 +1505,9 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
       languageCode: 'id',
       regionCode: 'ID',
       transitPreferences: {
-        allowedTravelModes: [...new Set(transitList.map(item => transitModes[item] || 'BUS'))],
+        allowedTravelModes: buildAllowedTravelModes(transitList),
       },
-    })
+    }, trace, 'multimodal_transit')
 
     let matchedTransit = null
     let partialTransit = null
@@ -1146,7 +1564,7 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
       const lastPrimaryStep = [...transit.parsedSteps].reverse().find(s => s.isTransit)
       const transferPoint = lastPrimaryStep?.arrivalPoint
       const transferStartMs = Number.isFinite(lastPrimaryStep?.end) ? lastPrimaryStep.end : arrivalAtStationMs
-      const secondLeg = await tryConnectingTransitLeg(fetcher, key, transferPoint, input.destination, 'TJ', transferStartMs, expectedBus, input.requiresBrt)
+      const secondLeg = await tryConnectingTransitLeg(fetcher, key, transferPoint, input.destination, 'TJ', transferStartMs, expectedBus, input.requiresBrt, trace)
       if (secondLeg) {
         const secondaryTransitSteps = secondLeg.parsedSteps
         const primaryEndIdx = transit.parsedSteps.findLastIndex(s => s.isTransit)
@@ -1220,7 +1638,8 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
         modePlan,
         legs: observedLegs,
         distanceSource: 'Google Routes API (moda utama tidak terverifikasi — total tidak dihitung)',
-        observedCandidateMeters: bestObservedCandidate?.inspected?.totalMeters ?? null,
+        observedCandidateMeters: bestObservedCandidate?.inspected?.totalMeters ?? sumDistances(observedLegs.map(l => l.meters)) ?? null,
+        observedCandidateOperators: describeFoundModes(observedLegs.filter(l => TRANSIT[l.mode] || l.mode === 'TRANSIT_OTHER')),
         segmentStates: [
           {
             label: `${MODES[roadMode] || roadMode} ke kandidat stasiun`,
@@ -1243,7 +1662,13 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
 
   // Step 3: Build verified legs and final walk
   const {candidate, transit, arrivalAtStationMs, isPartial, missingSegments} = winner
-  const measuredSteps = await repairTransferWalks(transit.parsedSteps, fetcher, key)
+  const measuredSteps = await repairTransferWalks(transit.parsedSteps, fetcher, key, trace, {
+    originPoint: candidate.station?.point || originPoint,
+    destination: input.destination,
+    expectedTransit,
+    expectedBus,
+    requiresBrt: input.requiresBrt,
+  })
   const transitSteps = measuredSteps.filter(step => step.isTransit)
   const firstTransitIndex = measuredSteps.findIndex(step => step.isTransit)
   const lastTransitIndex = measuredSteps.findLastIndex(step => step.isTransit)
@@ -1274,6 +1699,7 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
     measuredSteps.slice(lastTransitIndex + 1),
     lastTransit?.end,
     lastMileMode,
+    trace,
   )
 
   const legs = [
@@ -1378,9 +1804,16 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
 
   const auditStatus = effectivePartial ? 'PARTIAL_ESTIMATE' : 'COMPLETE_ESTIMATE'
   const status = effectivePartial ? 'REVIEW' : (proxyEstimated ? 'ESTIMATED' : 'OK')
+  const partialMeters = effectivePartial
+    ? legs.filter(leg => leg.verifiedOperator !== false && Number.isFinite(leg.meters)).reduce((sum, leg) => sum + leg.meters, 0)
+    : null
   const reasonParts = []
   if (proxyEstimated) reasonParts.push('Estimasi berbasis proxy.')
+  if (resolvedOriginAssumption) reasonParts.push(resolvedOriginAssumption)
   reasonParts.push(selectionNote)
+  if (measuredSteps.some(step => step.rescheduledTransfer)) {
+    reasonParts.push('Jalan kaki transfer melewati jadwal awal sehingga sambungan dijadwalkan ulang ke keberangkatan berikutnya.')
+  }
   if (!effectivePartial && allDistancesFinite === null) {
     reasonParts.push('Total memakai jarak agregat dari Google ditambah akses awal. Rincian segmen yang kosong tetap tidak diisi.')
   }
@@ -1398,6 +1831,7 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
     wait: transit.wait,
     proxyEstimated,
     proxyOrigin,
+    ...(resolvedOriginAssumption ? {originAssumption: resolvedOriginAssumption} : {}),
     destination: input.destination,
     transfer: {
       selectionMode,
@@ -1424,6 +1858,7 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
       distanceSource: effectivePartial
         ? 'Google Routes API (estimasi parsial; total belum lengkap karena ada segmen belum terverifikasi)'
         : 'Google Places & Routes API',
+      partialMeters: effectivePartial && partialMeters > 0 ? partialMeters : null,
       missingSegments,
       segmentStates,
     }),
@@ -1431,7 +1866,7 @@ async function planMultimodalRoadToTransit(input, key, fetcher, now, roadMode, t
   }
 }
 
-async function planTransitJourney(input, key, fetcher, now, modePlan) {
+async function planTransitJourney(input, key, fetcher, now, modePlan, trace = null) {
   const departureMs = Date.parse(input.departure)
   if (departureMs < now - 7 * day || departureMs > now + 100 * day) {
     return review('Tanggal transit di luar cakupan Google, yaitu 7 hari ke belakang sampai 100 hari ke depan.', {
@@ -1442,12 +1877,14 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
   let originPoint = input.origin
   let originWaypoint = originPoint ? waypoint(originPoint) : null
   let originLabel = input.query || 'Titik asal proxy'
-  const proxyEstimated = !input.origin
+  let resolvedOriginAssumption = ''
+  let resolvedPrecision = input.originPrecision || ''
+  let proxyEstimated = !input.origin
     || Boolean(input.query && !input.originPrecision)
     || /PROXY|DISTRICT_AREA|LOCALITY_TEXT|RESPONDENT_ADDRESS_TEXT|TIDAK_DIISI/i.test(input.originPrecision)
 
   if (!originPoint) {
-    const resolvedOrigin = await resolveOriginFromText(fetcher, key, input.query)
+    const resolvedOrigin = await resolveOriginFromText(fetcher, key, input.query, input.originCity, trace)
     if (resolvedOrigin.reviewReason) {
       return review(resolvedOrigin.reviewReason, {
         ...buildAuditFields({auditStatus: 'MISSING_ORIGIN', modePlan, legs: [], distanceSource: 'Belum tersedia'}),
@@ -1456,12 +1893,15 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
     originPoint = resolvedOrigin.point
     originWaypoint = resolvedOrigin.waypoint
     originLabel = resolvedOrigin.label
+    if (resolvedOrigin.proxyEstimated) proxyEstimated = true
+    if (resolvedOrigin.originPrecision) resolvedPrecision = resolvedOrigin.originPrecision
+    if (resolvedOrigin.originAssumption) resolvedOriginAssumption = resolvedOrigin.originAssumption
   }
   const proxyOrigin = {
     label: originLabel,
     lat: originPoint.lat,
     lon: originPoint.lon,
-    precision: input.originPrecision || '',
+    precision: resolvedPrecision,
     isProxy: proxyEstimated,
   }
 
@@ -1484,7 +1924,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
     if (input.boardingPoint) {
       boardingStationRecord = {id: '', name: input.boardingStation || 'Titik naik tercatat', point: input.boardingPoint}
     } else {
-      boardingStationRecord = await resolveRecordedStation(fetcher, key, input.boardingStation, originPoint, primaryMode)
+      boardingStationRecord = await resolveRecordedStation(fetcher, key, input.boardingStation, originPoint, primaryMode, trace)
     }
     if (boardingStationRecord?.point) {
       startWaypoint = boardingStationRecord.id ? {placeId: boardingStationRecord.id} : waypoint(boardingStationRecord.point)
@@ -1495,7 +1935,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
         travelMode: roadModes[accessMode],
         languageCode: 'id',
         regionCode: 'ID',
-      })
+      }, trace, 'station_access')
       if (accessRoutes[0]) {
         const accessSec = seconds(accessRoutes[0].duration) || 0
         startMs = departureMs + accessSec * 1000
@@ -1515,10 +1955,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
     }
   }
 
-  const allowedTravelModes = [...new Set(expectedTransit.map(item => transitModes[item] || 'BUS'))]
-  if (hasUnverifiedCompositeFeeder && !allowedTravelModes.includes('BUS')) {
-    allowedTravelModes.push('BUS')
-  }
+  const allowedTravelModes = buildAllowedTravelModes(expectedTransit, {includeBus: hasUnverifiedCompositeFeeder})
 
   const {routes = []} = await computeRoutes(fetcher, key, {
     origin: startWaypoint,
@@ -1529,7 +1966,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
     languageCode: 'id',
     regionCode: 'ID',
     transitPreferences: {allowedTravelModes},
-  })
+  }, trace, 'primary_transit')
 
   const inspectedList = routes.map(route => inspectTransitRoute(route, expectedTransit, expectedBus, input.requiresBrt, startMs, primaryMode))
   // Pick exact match first; for KRL+TJ also check exact sequence with/without leading angkot
@@ -1550,7 +1987,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
         const lastPrimaryStep = [...primaryMatch.parsedSteps].reverse().find(s => s.isTransit && operatorMatchesExpected(s.mode, primaryMode))
         const transferPoint = lastPrimaryStep?.arrivalPoint
         const transferStartMs = Number.isFinite(lastPrimaryStep?.end) ? lastPrimaryStep.end : startMs
-        const tjContinuation = await tryConnectingTransitLeg(fetcher, key, transferPoint, input.destination, 'TJ', transferStartMs, expectedBus, input.requiresBrt)
+        const tjContinuation = await tryConnectingTransitLeg(fetcher, key, transferPoint, input.destination, 'TJ', transferStartMs, expectedBus, input.requiresBrt, trace)
         if (tjContinuation) {
           const primaryEndIdx = primaryMatch.parsedSteps.findLastIndex(s => s.isTransit)
           const combinedSteps = [
@@ -1580,7 +2017,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
 
   // Step 2: If respondent selected TransJakarta (no rail), and direct transit didn't return TJ (e.g. outside DKI), check reachable TJ stops + feeder access!
   if (!chosen && primaryMode === 'TJ' && !boardingStationRecord) {
-    const tjCandidates = await searchNearbyStations(fetcher, key, originPoint, originWaypoint, input.destination, 'TJ', input.departure)
+    const tjCandidates = await searchNearbyStations(fetcher, key, originPoint, originWaypoint, input.destination, 'TJ', input.departure, trace)
     for (const stop of tjCandidates.slice(0, 3)) {
       if (!stop.point || stop.straightLineMeters > 20000) continue
       const accessMode = stop.straightLineMeters <= 1200 ? 'WALK' : 'MOTOR'
@@ -1591,7 +2028,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
         travelMode: roadModes[accessMode],
         languageCode: 'id',
         regionCode: 'ID',
-      })
+      }, trace, 'station_access')
       const accessRoute = accessRoutes[0]
       if (!accessRoute) continue
       const accessSec = seconds(accessRoute.duration) || 0
@@ -1604,8 +2041,8 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
         computeAlternativeRoutes: true,
         languageCode: 'id',
         regionCode: 'ID',
-        transitPreferences: {allowedTravelModes: ['BUS']},
-      })
+        transitPreferences: {allowedTravelModes: buildAllowedTravelModes(['TJ'])},
+      }, trace, 'tj_fallback_transit')
       const tjInspected = tjRoutes
         .map(r => inspectTransitRoute(r, ['TJ'], expectedBus, input.requiresBrt, stopStartMs, 'TJ'))
         .find(item => item.hasPrimary)
@@ -1632,40 +2069,72 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
     }
   }
 
-  // Step 3: If STILL no route with primaryMode found -> UNVERIFIED_SERVICE (with full audit of what Google actually found)
+  // Step 3: If STILL no route with primaryMode found -> try unrestricted TRANSIT alternatives to check if operator/alternative exists, then return UNVERIFIED_SERVICE with full audit
   if (!chosen) {
-    const firstObserved = inspectedList[0]
-    const observedLegs = firstObserved ? collapseConsecutiveNonTransit(firstObserved.parsedSteps) : []
-    const observedLabels = describeFoundModes(observedLegs)
-    const reason = observedLabels.length
-      ? `Layanan ${MODES[primaryMode] || primaryMode} tidak terverifikasi: Google Maps mengembalikan ${observedLabels.join(' → ')}, bukan ${MODES[primaryMode] || primaryMode}.`
-      : `Tidak ditemukan rute ${MODES[primaryMode] || primaryMode} yang dapat dijangkau pada waktu keberangkatan dari lokasi asal.`
-    return review(reason, {
-      source: 'Google Maps',
-      version: 'Routes API',
-      proxyEstimated,
-      proxyOrigin,
-      destination: input.destination,
-      legs: observedLegs,
-      ...buildAuditFields({
-        auditStatus: 'UNVERIFIED_SERVICE',
-        modePlan,
+    let alternativeList = inspectedList
+    if (!alternativeList.length) {
+      const {routes: altRoutes = []} = await computeRoutes(fetcher, key, {
+        origin: startWaypoint,
+        destination: waypoint(input.destination),
+        travelMode: 'TRANSIT',
+        departureTime: new Date(startMs).toISOString(),
+        computeAlternativeRoutes: true,
+        languageCode: 'id',
+        regionCode: 'ID',
+      }, trace, 'alternative_transit_audit')
+      alternativeList = altRoutes.map(route => inspectTransitRoute(route, expectedTransit, expectedBus, input.requiresBrt, startMs, primaryMode))
+      const recoveredAlt = alternativeList.find(item => item.matches)
+        || alternativeList.find(item => item.matchesInOrder)
+        || alternativeList.find(item => item.hasPrimary)
+      if (recoveredAlt) {
+        chosen = recoveredAlt
+        if (!recoveredAlt.matches && !recoveredAlt.matchesInOrder) {
+          const missingSecondary = expectedTransit.filter(exp => !recoveredAlt.seen.some(op => operatorMatchesExpected(op, exp)))
+          if (missingSecondary.length) {
+            isPartial = true
+            missingSegments.push(`Segmen transit pendukung (${missingSecondary.map(m => MODES[m] || m).join(', ')}) tidak muncul pada alternatif Google.`)
+          }
+        }
+      }
+    }
+    if (!chosen) {
+      const firstObserved = alternativeList.find(item => item.parsedSteps.some(s => s.isTransit)) || alternativeList[0]
+      const observedLegs = firstObserved ? collapseConsecutiveNonTransit(firstObserved.parsedSteps) : []
+      const observedLabels = describeFoundModes(observedLegs)
+      const observedOperators = describeFoundModes(observedLegs.filter(leg => TRANSIT[leg.mode] || leg.mode === 'TRANSIT_OTHER'))
+      const candidateMeters = firstObserved?.totalMeters ?? sumDistances(observedLegs.map(leg => leg.meters)) ?? null
+      const reason = observedLabels.length
+        ? `Layanan ${MODES[primaryMode] || primaryMode} tidak terverifikasi: Google Maps mengembalikan ${observedLabels.join(' → ')}, bukan ${MODES[primaryMode] || primaryMode}.`
+        : `Tidak ditemukan rute ${MODES[primaryMode] || primaryMode} yang dapat dijangkau pada waktu keberangkatan dari lokasi asal.`
+      return review(reason, {
+        source: 'Google Maps',
+        version: 'Routes API',
+        proxyEstimated,
+        proxyOrigin,
+        ...(resolvedOriginAssumption ? {originAssumption: resolvedOriginAssumption} : {}),
+        destination: input.destination,
         legs: observedLegs,
-        distanceSource: observedLegs.length
-          ? 'Google Routes API (operator tidak sesuai — angka jarak tidak dipakai sebagai total)'
-          : 'Tidak tersedia',
-        observedCandidateMeters: firstObserved?.totalMeters ?? null,
-        segmentStates: [
-          {
-            label: MODES[primaryMode] || primaryMode,
-            mode: primaryMode,
-            status: 'UNVERIFIED',
-            meters: null,
-            distanceSource: observedLabels.length ? `Google mengembalikan ${observedLabels.join(' → ')}` : 'Tidak ada rute',
-          },
-        ],
-      }),
-    })
+        ...buildAuditFields({
+          auditStatus: 'UNVERIFIED_SERVICE',
+          modePlan,
+          legs: observedLegs,
+          distanceSource: observedLegs.length
+            ? 'Google Routes API (operator tidak sesuai — angka jarak disimpan di kolom kandidat alternatif)'
+            : 'Tidak tersedia',
+          observedCandidateMeters: candidateMeters,
+          observedCandidateOperators: observedOperators,
+          segmentStates: [
+            {
+              label: MODES[primaryMode] || primaryMode,
+              mode: primaryMode,
+              status: 'UNVERIFIED',
+              meters: null,
+              distanceSource: observedLabels.length ? `Google mengembalikan ${observedLabels.join(' → ')}` : 'Tidak ada rute',
+            },
+          ],
+        }),
+      })
+    }
   }
 
   // Step 4: Verify composite/unknown feeder if respondent reported one (e.g. M-016 Mikrotrans/JakLingko/Angkot -> TJ)
@@ -1679,19 +2148,28 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
   }
   if (!chosen.busMatches && expectedBus.length && !chosen.matches) {
     isPartial = true
-    missingSegments.push('Koridor yang dilaporkan belum terverifikasi pada rute hasil.')
+    missingSegments.push(`Koridor yang dilaporkan (${expectedBus.join(', ')}) belum terverifikasi pada rute hasil.`)
   }
 
   const combinedRawSteps = await repairTransferWalks([
     ...(feederLeg ? [feederLeg] : []),
     ...chosen.parsedSteps,
-  ], fetcher, key)
+  ], fetcher, key, trace, {
+    originPoint,
+    destination: input.destination,
+    expectedTransit,
+    expectedBus,
+    requiresBrt: input.requiresBrt,
+  })
+  if (combinedRawSteps.some(step => step.rescheduledTransfer)) {
+    chosen = {...chosen, totalMeters: null, totalSeconds: null, routePoints: []}
+  }
   const trailingRoad = modePlan.trailingSteps.filter(step => ROAD[step.code])
   const lastTransitStep = combinedRawSteps.findLastIndex(step => step.isTransit)
   if (trailingRoad.length === 1 && lastTransitStep >= 0) {
     const last = combinedRawSteps[lastTransitStep]
     const mode = trailingRoad[0].code
-    const access = await computeLastMileWalk(fetcher,key,last.arrivalPoint,input.destination,[],last.end,mode)
+    const access = await computeLastMileWalk(fetcher,key,last.arrivalPoint,input.destination,[],last.end,mode,trace)
     if (Number.isFinite(access.walkMeters)) {
       combinedRawSteps.splice(lastTransitStep+1,combinedRawSteps.length,{
         mode,from:last.to,to:destinationLabel(input.destination),meters:access.walkMeters,
@@ -1783,9 +2261,16 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
     }
   }
 
+  const partialMeters = isPartial
+    ? legs.filter(leg => leg.verifiedOperator !== false && Number.isFinite(leg.meters)).reduce((sum, leg) => sum + leg.meters, 0)
+    : null
   const reasonParts = []
   if (proxyEstimated) reasonParts.push('Estimasi berbasis proxy.')
+  if (resolvedOriginAssumption) reasonParts.push(resolvedOriginAssumption)
   reasonParts.push(`Moda utama ${MODES[primaryMode] || primaryMode} terverifikasi (${describeFoundModes(transitLegs).join(' → ')}).`)
+  if (combinedRawSteps.some(step => step.rescheduledTransfer)) {
+    reasonParts.push('Jalan kaki transfer melewati jadwal awal sehingga sambungan dijadwalkan ulang ke keberangkatan berikutnya.')
+  }
   if (missingSegments.length) reasonParts.push(...missingSegments)
 
   return {
@@ -1797,6 +2282,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
     wait: chosen.wait,
     proxyEstimated,
     proxyOrigin,
+    ...(resolvedOriginAssumption ? {originAssumption: resolvedOriginAssumption} : {}),
     destination: input.destination,
     ...(firstTransit ? {
       transfer: {
@@ -1817,6 +2303,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
       distanceSource: isPartial
         ? 'Google Routes API (estimasi parsial; total belum lengkap karena ada segmen belum terverifikasi)'
         : 'Google Routes API (transit & akses)',
+      partialMeters: isPartial && partialMeters > 0 ? partialMeters : null,
       missingSegments,
       segmentStates,
     }),
@@ -1824,7 +2311,7 @@ async function planTransitJourney(input, key, fetcher, now, modePlan) {
   }
 }
 
-async function inferTransitJourney(input, key, fetcher, now, modePlan) {
+async function inferTransitJourney(input, key, fetcher, now, modePlan, trace = null) {
   const start = Date.parse(input.departure)
   if (start < now - 7 * day || start > now + 100 * day) {
     return review('Tanggal transit di luar cakupan Google, yaitu 7 hari ke belakang sampai 100 hari ke depan.', {
@@ -1832,16 +2319,16 @@ async function inferTransitJourney(input, key, fetcher, now, modePlan) {
     })
   }
   const origin = input.origin ? {point:input.origin,waypoint:waypoint(input.origin),label:input.query}
-    : await resolveOriginFromText(fetcher,key,input.query)
+    : await resolveOriginFromText(fetcher,key,input.query,input.originCity,trace)
   if (!origin.point) return review(origin.reviewReason, {
     ...buildAuditFields({auditStatus:'MISSING_ORIGIN',modePlan,legs:[],distanceSource:'Belum tersedia'}),
   })
-  const region = jakartaOrigin(input.originCity)
+  const region = jakartaOrigin(inferCityFromText(input.originCity, input.query))
   const {routes = []} = await computeRoutes(fetcher,key,{
     origin:origin.waypoint,destination:waypoint(input.destination),travelMode:'TRANSIT',
     computeAlternativeRoutes:true,departureTime:new Date(start).toISOString(),languageCode:'id',regionCode:'ID',
-  })
-  const choices = routes.flatMap(route => {
+  },trace,'infer_transit')
+  const rawChoices = routes.flatMap(route => {
     const candidate = inspectTransitRoute(route,[],[],false,start)
     const services = candidate.parsedSteps.filter(step => step.isTransit)
     const known = services.filter(step => RAIL_MODES.has(step.mode) || step.mode === 'TJ' || step.mode === 'ANGKOT')
@@ -1849,26 +2336,45 @@ async function inferTransitJourney(input, key, fetcher, now, modePlan) {
     const preferred = known.filter(step => region === 'INSIDE' ? step.mode === 'TJ' : region === 'OUTSIDE' && RAIL_MODES.has(step.mode))
     const main = [...(preferred.length ? preferred : known)].sort((a,b) => (b.meters ?? -1) - (a.meters ?? -1))[0]
     const meters = candidate.totalMeters ?? sumDistances(candidate.parsedSteps.map(step=>step.meters))
-    const rank = (meters === null ? 4 : 0) + (preferred.length ? 0 : 1)
-    return [{candidate,main,meters,rank}]
+    return [{candidate,main,meters,hasPreferred: preferred.length > 0}]
+  })
+  const fastestSec = Math.min(...rawChoices.map(c => c.candidate.totalSeconds ?? Infinity))
+  const choices = rawChoices.map(choice => {
+    const sec = choice.candidate.totalSeconds ?? Infinity
+    const reasonablePreferred = choice.hasPreferred && (!Number.isFinite(fastestSec) || !Number.isFinite(sec) || sec <= fastestSec * 2.5)
+    const rank = (choice.meters === null ? 4 : 0) + (reasonablePreferred ? 0 : 1)
+    return {...choice, rank}
   }).sort((a,b)=>a.rank-b.rank || (a.candidate.totalSeconds ?? Infinity)-(b.candidate.totalSeconds ?? Infinity))
   const chosen = choices[0]
   if (!chosen) return review('Angkutan umum tidak dirinci dan layanan yang cocok belum ditemukan dari titik asal.',{
     ...buildAuditFields({auditStatus:'UNVERIFIED_SERVICE',modePlan,legs:[],distanceSource:'Belum tersedia'}),
   })
-  const {candidate,main,meters} = chosen
-  const legs = collapseConsecutiveNonTransit(candidate.parsedSteps.map(step=>({...step,verifiedOperator:step.mode !== 'TRANSIT_OTHER'})))
+  const {candidate,main} = chosen
+  const repairedSteps = await repairTransferWalks(candidate.parsedSteps, fetcher, key, trace, {
+    originPoint: origin.point,
+    destination: input.destination,
+    expectedTransit: candidate.seen,
+  })
+  const legs = collapseConsecutiveNonTransit(repairedSteps.map(step=>({...step,verifiedOperator:step.mode !== 'TRANSIT_OTHER'})))
+  const meters = repairedSteps.some(s => s.rescheduledTransfer)
+    ? sumDistances(legs.map(l => l.meters))
+    : (sumDistances(legs.map(l => l.meters)) ?? candidate.totalMeters)
   const assumption = region === 'INSIDE' ? 'Asal di DKI. TransJakarta diprioritaskan jika tersedia.'
     : region === 'OUTSIDE' ? 'Asal di luar DKI. Layanan rel diprioritaskan jika tersedia.'
       : 'Wilayah asal belum terklasifikasi. Moda dipilih dari layanan yang ditemukan.'
-  const complete = Number.isFinite(meters)
+  const complete = Number.isFinite(meters) && !repairedSteps.some(s => s.transferTimingConflict)
+  const partialMeters = !complete
+    ? legs.filter(l => l.verifiedOperator !== false && Number.isFinite(l.meters)).reduce((a, b) => a + b.meters, 0)
+    : null
   return {
     status:complete ? 'ESTIMATED' : 'REVIEW', source:'Google Maps',version:'Routes API',
-    meters,seconds:candidate.totalSeconds,wait:candidate.wait,legs,routePoints:candidate.routePoints,
-    proxyOrigin:{...origin.point,label:origin.label,precision:input.originPrecision,isProxy:true},
+    meters: complete ? meters : null, seconds:candidate.totalSeconds,wait:candidate.wait,legs,routePoints:candidate.routePoints,
+    proxyOrigin:{...origin.point,label:origin.label,precision:origin.originPrecision || input.originPrecision,isProxy:true},
+    ...(origin.originAssumption ? {originAssumption: origin.originAssumption} : {}),
     destination:input.destination,
     ...buildAuditFields({auditStatus:complete ? 'COMPLETE_ESTIMATE' : 'PARTIAL_ESTIMATE',
-      modePlan:{...modePlan,primaryLabel:MODES[main.mode]},legs,distanceSource:'Google Routes API (moda diasumsikan)'}),
+      modePlan:{...modePlan,primaryLabel:MODES[main.mode]},legs,distanceSource:'Google Routes API (moda diasumsikan)',
+      partialMeters: !complete && partialMeters > 0 ? partialMeters : null}),
     modeAssumption:assumption,
     reason:`${assumption} Rute yang dipakai menggunakan ${MODES[main.mode]} sebagai moda utama perkiraan.`,
   }
@@ -1877,63 +2383,110 @@ async function inferTransitJourney(input, key, fetcher, now, modePlan) {
 export async function planGoogle(input, key, fetcher = fetch, now = Date.now()) {
   const modePlan = input.modePlan || analyzeModePlan(input.modeText, input.modes)
   const primaryMode = modePlan.primaryMode
-  if (primaryMode === 'AUTO_TRANSIT') return inferTransitJourney(input,key,fetcher,now,modePlan)
-
-  // Case 1: Private road vehicle -> Transit (e.g. M-002 MOTOR -> KRL, or MOTOR -> KRL -> TJ)
-  const firstStep = modePlan.parsed.find(step => step.code !== 'WALK')
-  if (firstStep && ROAD[firstStep.code] && modePlan.transitSequence.length) {
-    return planMultimodalRoadToTransit(input, key, fetcher, now, firstStep.code, modePlan.transitSequence, modePlan)
+  const trace = {
+    rowId: input.rowId || '',
+    sentModes: [],
+    sensitiveValues: [key, input.query].filter(Boolean),
   }
+  const attachTrace = result => ({
+    ...result,
+    ...(trace.rowId ? {testedId: trace.rowId} : {}),
+    ...(trace.sentModes.length ? {sentModes: [...trace.sentModes]} : {}),
+  })
 
-  // Case 2: Transit primary (KRL, MRT, LRT, TJ, ANGKOT) — including composite feeders or KRL -> TJ
-  if (primaryMode && TRANSIT[primaryMode]) {
-    return planTransitJourney(input, key, fetcher, now, modePlan)
-  }
-
-  // Case 3: Pure Road (CAR, MOTOR, BIKE, WALK)
-  const roadMode = primaryMode || 'WALK'
-  let origin = input.origin && waypoint(input.origin)
-  let resolvedPoint = input.origin
-  if (!origin) {
-    const resolvedOrigin = await resolveOriginFromText(fetcher, key, input.query)
-    if (resolvedOrigin.reviewReason) {
-      return review(resolvedOrigin.reviewReason, {
-        ...buildAuditFields({auditStatus: 'MISSING_ORIGIN', modePlan, legs: [], distanceSource: 'Belum tersedia'}),
-      })
+  try {
+    if (primaryMode === 'AUTO_TRANSIT') {
+      return attachTrace(await inferTransitJourney(input, key, fetcher, now, modePlan, trace))
     }
-    origin = resolvedOrigin.waypoint
-    resolvedPoint = resolvedOrigin.point
-  }
-  const body = {
-    origin,
-    destination: waypoint(input.destination),
-    travelMode: roadModes[roadMode] || 'WALK',
-    languageCode: 'id',
-    regionCode: 'ID',
-  }
-  const {routes = []} = await computeRoutes(fetcher, key, body)
-  if (!routes.length) {
-    return review('Google Maps tidak menemukan rute untuk skenario ini.', {
-      destination: input.destination,
-      ...buildAuditFields({auditStatus: 'UNVERIFIED_SERVICE', modePlan, legs: [], distanceSource: 'Tidak tersedia'}),
-    })
-  }
-  const isProxy = !input.origin || /PROXY|DISTRICT_AREA|LOCALITY_TEXT|RESPONDENT_ADDRESS_TEXT|TIDAK_DIISI/i.test(input.originPrecision)
-  const result = summarize(routes.find(route => routeDistance(route) !== null) ?? routes[0], input, roadMode, isProxy)
-  if (result.meters === null) result.reason = 'Mesin routing mengembalikan rute, tetapi jarak jaringan tidak tersedia.'
-  if (modePlan.assumesRideHailingMotor) {
-    result.reason = [result.reason, result.modeAssumption].filter(Boolean).join(' ')
-    if (result.status === 'OK') result.status = 'ESTIMATED'
-  }
-  if (resolvedPoint) {
-    result.proxyOrigin = {
-      label: input.query || 'Titik asal',
-      lat: resolvedPoint.lat,
-      lon: resolvedPoint.lon,
-      precision: input.originPrecision || '',
-      isProxy,
+
+    // Case 1: Private road vehicle -> Transit (e.g. M-002 MOTOR -> KRL, or MOTOR -> KRL -> TJ)
+    const firstStep = modePlan.parsed.find(step => step.code !== 'WALK')
+    if (firstStep && ROAD[firstStep.code] && modePlan.transitSequence.length) {
+      return attachTrace(await planMultimodalRoadToTransit(input, key, fetcher, now, firstStep.code, modePlan.transitSequence, modePlan, trace))
     }
+
+    // Case 2: Transit primary (KRL, MRT, LRT, TJ, ANGKOT) — including composite feeders or KRL -> TJ
+    if (primaryMode && TRANSIT[primaryMode]) {
+      return attachTrace(await planTransitJourney(input, key, fetcher, now, modePlan, trace))
+    }
+
+    // Case 3: Pure Road (CAR, MOTOR, BIKE, WALK)
+    const roadMode = primaryMode || 'WALK'
+    let origin = input.origin && waypoint(input.origin)
+    let resolvedPoint = input.origin
+    let resolvedLabel = input.query || 'Titik asal'
+    let resolvedOriginAssumption = ''
+    let resolvedPrecision = input.originPrecision || ''
+    if (!origin) {
+      const resolvedOrigin = await resolveOriginFromText(fetcher, key, input.query, input.originCity, trace)
+      if (resolvedOrigin.reviewReason) {
+        return attachTrace(review(resolvedOrigin.reviewReason, {
+          ...buildAuditFields({auditStatus: 'MISSING_ORIGIN', modePlan, legs: [], distanceSource: 'Belum tersedia'}),
+        }))
+      }
+      origin = resolvedOrigin.waypoint
+      resolvedPoint = resolvedOrigin.point
+      resolvedLabel = resolvedOrigin.label || resolvedLabel
+      if (resolvedOrigin.originPrecision) resolvedPrecision = resolvedOrigin.originPrecision
+      if (resolvedOrigin.originAssumption) resolvedOriginAssumption = resolvedOrigin.originAssumption
+    }
+    const body = {
+      origin,
+      destination: waypoint(input.destination),
+      travelMode: roadModes[roadMode] || 'WALK',
+      languageCode: 'id',
+      regionCode: 'ID',
+    }
+    const {routes = []} = await computeRoutes(fetcher, key, body, trace, 'pure_road')
+    if (!routes.length) {
+      return attachTrace(review('Google Maps tidak menemukan rute untuk skenario ini.', {
+        destination: input.destination,
+        ...buildAuditFields({auditStatus: 'UNVERIFIED_SERVICE', modePlan, legs: [], distanceSource: 'Tidak tersedia'}),
+      }))
+    }
+    const isProxy = !input.origin || Boolean(resolvedOriginAssumption) || /PROXY|DISTRICT_AREA|LOCALITY_TEXT|RESPONDENT_ADDRESS_TEXT|TIDAK_DIISI/i.test(resolvedPrecision)
+    const result = summarize(routes.find(route => routeDistance(route) !== null) ?? routes[0], input, roadMode, isProxy)
+    if (result.meters === null) result.reason = 'Mesin routing mengembalikan rute, tetapi jarak jaringan tidak tersedia.'
+    if (resolvedOriginAssumption) {
+      result.originAssumption = resolvedOriginAssumption
+      result.reason = [result.reason, resolvedOriginAssumption].filter(Boolean).join(' ')
+    }
+    if (modePlan.assumesRideHailingMotor) {
+      result.reason = [result.reason, result.modeAssumption].filter(Boolean).join(' ')
+      if (result.status === 'OK') result.status = 'ESTIMATED'
+    }
+    if (resolvedPoint) {
+      result.proxyOrigin = {
+        label: resolvedLabel,
+        lat: resolvedPoint.lat,
+        lon: resolvedPoint.lon,
+        precision: resolvedPrecision,
+        isProxy,
+      }
+    }
+    result.proxyEstimated = isProxy
+    return attachTrace(result)
+  } catch (error) {
+    if (error?.code === 'GOOGLE_ROW_BAD_REQUEST') {
+      return attachTrace(review(error.message, {
+        errorType: 'row_data',
+        code: error.code,
+        upstreamStatus: error.upstreamStatus || 400,
+        api: error.api || 'Routes API',
+        googleMessage: error.googleMessage || '',
+        destination: input.destination,
+        ...buildAuditFields({
+          auditStatus: error.rowAuditStatus || 'UNVERIFIED_SERVICE',
+          modePlan,
+          legs: [],
+          distanceSource: 'Belum tersedia',
+        }),
+      }))
+    }
+    if (error && typeof error === 'object') {
+      if (!Array.isArray(error.sentModes) || !error.sentModes.length) error.sentModes = [...trace.sentModes]
+      if (!error.testedId && trace.rowId) error.testedId = trace.rowId
+    }
+    throw error
   }
-  result.proxyEstimated = isProxy
-  return result
 }

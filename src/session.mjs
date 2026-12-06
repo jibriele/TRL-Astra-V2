@@ -28,20 +28,70 @@ export function readSessionBackup(value) {
   return {...value, scenario:{...scenario, ...point, demo:scenario.demo === true}}
 }
 
+export function failedFromLrtMappingBug(row, result) {
+  if (!result) return false
+  const hasLrt = Array.isArray(row?.modes) && row.modes.some(mode => ['LRT', 'LRTJ', 'LRTJB'].includes(mode))
+  const text = [result.reason, result.googleMessage].filter(Boolean).join(' ')
+  if (result.code === 'GOOGLE_REQUEST_MAPPING') return true
+  if (result.status === 'ERROR' && (result.upstreamStatus === 400 || /HTTP 400|INVALID_ARGUMENT|\bTRAM\b|allowed_travel_modes/i.test(text))) {
+    return true
+  }
+  if (hasLrt && result.status === 'REVIEW' && /HTTP 400|INVALID_ARGUMENT|\bTRAM\b|allowed_travel_modes/i.test(text)) {
+    return true
+  }
+  return false
+}
+
+export function isReusableBatchResult(row, result) {
+  if (!result || result.status === 'ERROR') return false
+  if (failedFromLrtMappingBug(row, result)) return false
+  return true
+}
+
 export function retryNeeded(result) {
   return !result || ['REVIEW','ERROR'].includes(result.status) || !Number.isFinite(result.meters)
 }
 
-export function preferRetry(previous, next) {
-  if (!previous || previous.status === 'ERROR') return next
+export function createSessionBackup({dataset, results, scenario, filename, progress, originOverrides = {}, exportedAt = new Date().toISOString()}) {
+  return {
+    version: 'trl-astra-session-v2',
+    exportedAt,
+    filename: filename || dataset?.sheet || 'session-backup.xlsx',
+    scenario: {
+      date: scenario.date,
+      time: scenario.time,
+      lat: String(scenario.lat),
+      lon: String(scenario.lon),
+      demo: Boolean(scenario.demo),
+    },
+    dataset: {
+      sheet: dataset.sheet,
+      headers: dataset.headers,
+      rows: dataset.rows,
+    },
+    results,
+    ...(progress ? {progress} : {}),
+    ...(originOverrides && Object.keys(originOverrides).length ? {originOverrides} : {}),
+  }
+}
+
+export function preferRetry(previous, next, row = null) {
+  if (!previous || previous.status === 'ERROR' || failedFromLrtMappingBug(row, previous)) return next
   const score = value => {
-    if (Number.isFinite(value.meters) && ['OK','ESTIMATED','SIMULATED'].includes(value.status)) return 3
+    if (Number.isFinite(value.meters) && ['OK','ESTIMATED','SIMULATED'].includes(value.status) &&
+      value.auditStatus !== 'PARTIAL_ESTIMATE' && value.auditStatus !== 'UNVERIFIED_SERVICE') return 4
     if ((value.auditStatus === 'PARTIAL_ESTIMATE' || value.auditStatus === 'COMPLETE_ESTIMATE') &&
       value.legs?.some(leg => Number.isFinite(leg.meters) && leg.verifiedOperator !== false)) return 2
     if (Number.isFinite(value.observedCandidateMeters)) return 1
     return 0
   }
-  return score(next) >= score(previous) && next.status !== 'ERROR'
+  const prevScore = score(previous)
+  const nextScore = score(next)
+  // Always preserve an existing valid total distance!
+  if (prevScore === 4) {
+    return nextScore === 4 ? previous : {...previous, retryReason: 'Jarak total lama dipertahankan.'}
+  }
+  return nextScore >= prevScore && next.status !== 'ERROR'
     ? next
-    : {...previous, retryReason:next.reason || 'Percobaan ulang belum memperbaiki hasil.'}
+    : {...previous, retryReason: next.reason || 'Percobaan ulang belum memperbaiki hasil.'}
 }

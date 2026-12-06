@@ -18,7 +18,7 @@ export function readConfig(env = process.env) {
 
 function proxySafeErrorStatus(httpStatus) {
   if (httpStatus === 429) return 429
-  if (httpStatus === 400 || httpStatus === 413 || httpStatus === 404) return httpStatus
+  if (httpStatus === 400 || httpStatus === 413 || httpStatus === 404 || httpStatus === 422) return httpStatus
   if (httpStatus === 401 || httpStatus === 403) return 422
   if (httpStatus === 502 || httpStatus === 503 || httpStatus === 504) return 422
   return 500
@@ -26,9 +26,13 @@ function proxySafeErrorStatus(httpStatus) {
 
 function redactSecrets(text, ...secrets) {
   let safe = String(text || '')
+  safe = safe.replace(/AIza[0-9A-Za-z_-]{20,}/g, '[REDACTED]')
   for (const secret of secrets) {
-    if (typeof secret === 'string' && secret.length >= 8) {
-      safe = safe.split(secret).join('[REDACTED]')
+    if (typeof secret === 'string' && secret.trim().length >= 4) {
+      const clean = secret.trim()
+      const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const replacement = validKey(clean) ? '[REDACTED]' : '[alamat disamarkan]'
+      safe = safe.replace(new RegExp(escaped, 'gi'), replacement)
     }
   }
   return safe
@@ -102,7 +106,8 @@ export async function createApp(config = readConfig(), options = {}) {
     active += 1
     try {
       const result = await planGoogle(input, key, options.fetcher)
-      console.log(`[api] POST /api/route -> 200 status=${result.status} modes=${input.modes.join('->')}`)
+      const sentSummary = Array.isArray(result.sentModes) && result.sentModes.length ? result.sentModes.join(';') : '-'
+      console.log(`[api] POST /api/route -> 200 id=${input.rowId || '-'} status=${result.status} modes=${input.modes.join('->')} sent=${sentSummary}`)
       return res.json(result)
     } catch (error) {
       const upstreamStatus = error.upstreamStatus || error.httpStatus || 502
@@ -111,10 +116,13 @@ export async function createApp(config = readConfig(), options = {}) {
       const code = error.code || 'GOOGLE_UNAVAILABLE'
       const errorType = error.errorType || (status === 429 ? 'quota' : 'api_config')
       const api = error.api || ''
+      const testedId = error.testedId || input.rowId || ''
+      const sentModes = Array.isArray(error.sentModes) ? error.sentModes : []
       const rawReason = error.httpStatus ? error.message : 'Google Maps tidak dapat dijangkau atau responsnya tidak lengkap.'
-      const reason = redactSecrets(rawReason, key, manualKey, config.key)
-      const cloudConsoleHint = redactSecrets(error.cloudConsoleHint || '', key, manualKey, config.key)
-      console.warn(`[api] POST /api/route -> ${status} code=${code} source=${source} api=${api || '-'} upstream=${upstreamStatus}`)
+      const reason = redactSecrets(rawReason, key, manualKey, config.key, input.query)
+      const googleMessage = redactSecrets(error.googleMessage || '', key, manualKey, config.key, input.query)
+      const cloudConsoleHint = redactSecrets(error.cloudConsoleHint || '', key, manualKey, config.key, input.query)
+      console.warn(`[api] POST /api/route -> ${status} id=${testedId || '-'} code=${code} errorType=${errorType} source=${source} api=${api || '-'} upstream=${upstreamStatus} sent=${sentModes.join(';') || '-'}`)
       return res.status(status).json({
         status: 'ERROR',
         code,
@@ -122,6 +130,9 @@ export async function createApp(config = readConfig(), options = {}) {
         source,
         upstreamStatus,
         ...(api ? {api} : {}),
+        ...(testedId ? {testedId} : {}),
+        ...(sentModes.length ? {sentModes} : {}),
+        ...(googleMessage ? {googleMessage} : {}),
         ...(cloudConsoleHint ? {cloudConsoleHint} : {}),
         reason,
       })

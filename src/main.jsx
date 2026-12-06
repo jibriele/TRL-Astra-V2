@@ -7,8 +7,21 @@ import {auditStatusLabels, MODES, normalize, preflight, readPoint, recoverOrigin
 import {demoDataset, m002Dataset, simulate} from './demo.mjs'
 import {importWorkbook, importCoordinates} from './workbook.mjs'
 import {auditCategory, exportAuditWorkbook} from './audit-workbook.mjs'
-import {preferRetry, readSessionBackup, retryNeeded} from './session.mjs'
+import {createSessionBackup, failedFromLrtMappingBug, isReusableBatchResult, preferRetry, readSessionBackup, retryNeeded} from './session.mjs'
 import {requestBackendJson} from './api.mjs'
+import {
+  applyOriginOverride,
+  buildRecoveryPlan,
+  hasCompleteTotalDistance,
+  isSimulatedResult,
+  measuredPartialMeters,
+  originGroupKey,
+  PATHWAY_LABELS,
+  pickPriorityTestRows,
+  reconcilePartialRoute,
+  summarizeRecoveryRecap,
+} from './recovery.mjs'
+import {OriginConfirmBox, RecoveryPanel, RecoveryRecap} from './RecoveryPanel.jsx'
 import './style.css'
 
 const RouteMap = lazy(() => import('./Map.jsx'))
@@ -38,7 +51,7 @@ const measuredPartial = result => {
 const precisionText = value => ({DISTRICT_AREA: 'Proxy kecamatan', ADMINISTRATIVE_CENTER_PROXY: 'Proxy administratif',
   RESPONDENT_ADDRESS_TEXT: 'Alamat dilaporkan', LOCALITY_TEXT: 'Nama kawasan', SIMULASI: 'Simulasi'})[value] || 'Perlu verifikasi'
 const roadDistanceLabel = mode => ({MOTOR: 'Jarak motor', CAR: 'Jarak mobil', BIKE: 'Jarak sepeda'})[mode] || 'Jarak kendaraan'
-const transitDistanceLabel = mode => ({KRL: 'Jarak KRL', TJ: 'Jarak Transjakarta', MRT: 'Jarak MRT', LRTJ: 'Jarak LRT Jakarta', LRTJB: 'Jarak LRT Jabodebek'})[mode] || 'Jarak transit'
+const transitDistanceLabel = mode => ({KRL: 'Jarak KRL', TJ: 'Jarak Transjakarta', MRT: 'Jarak MRT', LRT: 'Jarak LRT', LRTJ: 'Jarak LRT Jakarta', LRTJB: 'Jarak LRT Jabodebek'})[mode] || 'Jarak transit'
 const outcomeLabel = item => item.outcome === 'SELECTED'
   ? 'dipilih'
   : item.outcome === 'OPERATOR_MISMATCH'
@@ -48,18 +61,29 @@ const formatRouteError = result => {
   if (!result) return 'Koneksi gagal.'
   const prefix = {
     preview_access: '[Akses Preview] ',
+    request_mapping: '[Pemetaan Request API] ',
+    row_data: '[Data Baris · Perlu review] ',
     api_config: '[Konfigurasi API] ',
     quota: '[Kuota API] ',
     route_not_found: '[Rute tidak ditemukan] ',
   }[result.errorType] || ''
-  return [prefix + (result.reason || 'Koneksi gagal.'), result.cloudConsoleHint].filter(Boolean).join(' ')
+  const reason = result.reason || 'Koneksi gagal.'
+  const parts = [prefix + reason]
+  if (Array.isArray(result.sentModes) && result.sentModes.length && !reason.includes(result.sentModes[0])) {
+    parts.push('Moda dikirim: ' + result.sentModes.join(' → ') + '.')
+  }
+  if (result.googleMessage && !reason.includes(result.googleMessage)) {
+    parts.push('Pesan Google: ' + result.googleMessage)
+  }
+  if (result.cloudConsoleHint) parts.push(result.cloudConsoleHint)
+  return parts.join(' ')
 }
 
 function collapseDisplayLegs(legs) {
   if (!Array.isArray(legs) || !legs.length) return []
   const collapsed = []
   for (const leg of legs) {
-    const isTransitLeg = Boolean(leg.line) || ['KRL', 'TJ', 'MRT', 'LRTJ', 'LRTJB', 'TRANSIT_OTHER'].includes(leg.mode)
+    const isTransitLeg = Boolean(leg.line) || ['KRL', 'TJ', 'MRT', 'LRT', 'LRTJ', 'LRTJB', 'ANGKOT', 'TRANSIT_OTHER'].includes(leg.mode)
     const prev = collapsed.at(-1)
     if (!isTransitLeg && prev && !prev._isTransit && prev.mode === leg.mode) {
       const prevCount = prev.stepsCollapsed || 1
@@ -80,6 +104,17 @@ function collapseDisplayLegs(legs) {
 
 function download(bytes, filename) {
   const url = URL.createObjectURL(new Blob([bytes], {type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}))
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.append(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+function downloadJson(data, filename) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], {type: 'application/json'}))
   const link = document.createElement('a')
   link.href = url
   link.download = filename
@@ -176,7 +211,7 @@ function Table({rows, results, checks, onSelect, selected}) {
   </section>
 }
 
-function Detail({row, result, check, browserKey, mapKeySameAsBackend, mapKeyInvalidFormat, destination, canRunSingle, busy, onRunSingle}) {
+function Detail({row, result, check, recoveryInfo, browserKey, mapKeySameAsBackend, mapKeyInvalidFormat, destination, canRunSingle, busy, onRunSingle, onConfirmOrigin}) {
   if (!row) return null
   const transfer = result?.transfer
   const breakdown = result?.breakdown
@@ -192,13 +227,17 @@ function Detail({row, result, check, browserKey, mapKeySameAsBackend, mapKeyInva
     ? result.foundModes.join(' → ')
     : (result ? 'Tidak ditemukan layanan yang cocok' : 'Belum dihitung')
   const distanceSourceText = result?.distanceSource || (result?.source ? `Sumber ${result.source}` : 'Belum tersedia')
+  const partialMetersVal = measuredPartialMeters(result)
+  const altOperatorText = Array.isArray(result?.observedCandidateOperators) && result.observedCandidateOperators.length
+    ? result.observedCandidateOperators.join(' → ')
+    : (Array.isArray(result?.foundModes) && result.foundModes.length ? result.foundModes.join(' → ') : '')
   const totalDistanceText = auditKey === 'PARTIAL_ESTIMATE'
     ? 'Belum tersedia (estimasi parsial)'
     : auditKey === 'UNVERIFIED_SERVICE'
       ? 'Tidak dihitung (layanan tidak terverifikasi)'
       : auditKey === 'MISSING_ORIGIN'
         ? 'Titik asal belum tersedia'
-        : Number.isFinite(result?.meters)
+        : hasCompleteTotalDistance(result)
           ? formatKm(result.meters)
           : 'Belum tersedia'
   const selectionText = transfer?.selectionMode === 'AUTO'
@@ -209,16 +248,23 @@ function Detail({row, result, check, browserKey, mapKeySameAsBackend, mapKeyInva
   return <section className="panel route-detail" aria-label="Rincian rute">
     <div className="panel-head"><div><h2>Rincian {row.id || 'baris ' + row.key}</h2><p>{reportedModes}</p></div>
       <div className="detail-badges">
+        {result && <span className={'mode-badge ' + (isSimulatedResult(result) ? 'mode-sim' : 'mode-live')}>
+          {isSimulatedResult(result) ? 'Simulasi' : 'Live Google Maps'}
+        </span>}
         {auditLabel && <span className={'audit-pill audit-' + auditKey.toLowerCase().replace(/_/g, '-')}>{auditLabel}</span>}
         <Badge status={shownStatus(result,check)}/>
       </div>
     </div>
     <div className="transfer-summary">
       <div className="meta-tags">
-        {result?.proxyEstimated && <span className="meta-tag meta-tag-proxy">Estimasi berbasis proxy</span>}
+        {(result?.proxyEstimated || row.originConfirmed) && <span className="meta-tag meta-tag-proxy">Estimasi berbasis proxy</span>}
+        {recoveryInfo?.pathway && !['PRESERVED_TOTAL', 'EXCLUDED'].includes(recoveryInfo.pathway) &&
+          <span className="meta-tag">Jalur: {PATHWAY_LABELS[recoveryInfo.pathway]}</span>}
         {transfer?.selectionMode === 'AUTO' && <span className="meta-tag meta-tag-auto">Dipilih otomatis</span>}
         {transfer?.selectionMode === 'RECORDED' && <span className="meta-tag">Tercatat responden</span>}
       </div>
+      {recoveryInfo?.pathway === 'NEEDS_ORIGIN_CONFIRMATION' && onConfirmOrigin &&
+        <OriginConfirmBox row={row} info={recoveryInfo} onConfirm={onConfirmOrigin} busy={busy}/>}
       <div className="transfer-grid">
         <div className="transfer-card">
           <span>Moda dilaporkan</span>
@@ -232,16 +278,20 @@ function Detail({row, result, check, browserKey, mapKeySameAsBackend, mapKeyInva
         <div className="transfer-card">
           <span>Moda ditemukan</span>
           <strong>{foundModesText}</strong>
-          {Number.isFinite(result?.observedCandidateMeters) && <small>Kandidat Google (operator berbeda): {formatKm(result.observedCandidateMeters)}</small>}
+          {Number.isFinite(result?.observedCandidateMeters) && <small>Kandidat alternatif: {formatKm(result.observedCandidateMeters)}{altOperatorText ? ` (${altOperatorText})` : ''}</small>}
         </div>
         <div className="transfer-card">
           <span>Total perjalanan</span>
           <strong>{totalDistanceText}</strong>
           <small>{distanceSourceText}</small>
-          {auditLabel === 'Estimasi parsial' && Number.isFinite(measuredPartial(result)) &&
-            <small>Segmen yang tersedia: {formatKm(measuredPartial(result))}</small>}
+          {auditLabel === 'Estimasi parsial' && Number.isFinite(partialMetersVal) &&
+            <small>Jarak parsial terukur: {formatKm(partialMetersVal)}</small>}
         </div>
       </div>
+      {Array.isArray(result?.missingSegments) && result.missingSegments.length > 0 && <div className="map-diagnostic map-diagnostic-warn">
+        <strong>Bagian perjalanan yang masih hilang ({row.id || 'baris ' + row.key}):</strong>
+        <ul className="missing-list">{result.missingSegments.map((note, idx) => <li key={idx}>{note}</li>)}</ul>
+      </div>}
       {(transfer || breakdown || proxyOrigin) && <div className="transfer-grid">
         {(proxyOrigin || result?.proxyEstimated) && <div className="transfer-card">
           <span>{proxyOrigin?.isProxy || result?.proxyEstimated ? 'Titik proxy' : 'Titik asal'}</span>
@@ -316,17 +366,28 @@ function Detail({row, result, check, browserKey, mapKeySameAsBackend, mapKeyInva
             <p>{item.status === 'UNVERIFIED' ? 'Segmen pendukung / layanan belum terverifikasi' : 'Segmen belum tersedia'}</p>
             <small>{item.distanceSource}</small></div>
         </div>)}
+        {result.sentModes?.length > 0 && <p className="source-tag"><strong>Moda dikirim ke Google:</strong> {result.sentModes.join(' → ')}</p>}
+        {result.googleMessage && <p className="source-tag"><strong>Pesan Google (disaring):</strong> {result.googleMessage}</p>}
         {result.reason && <p className="source-tag"><strong>Alasan status:</strong> {result.reason}</p>}
         {result.retryReason && <p className="source-tag"><strong>Percobaan ulang:</strong> {result.retryReason}</p>}
         <small className="source-tag">Sumber {result.source} · {result.version}</small>
         {result.source === 'Google Maps' && displayLegs.some(leg => ['WALK', 'BIKE', 'MOTOR'].includes(leg.mode)) &&
           <small className="source-tag">Rute jalan kaki, sepeda, atau motor mungkin tidak mencerminkan jalur yang tersedia di lapangan.</small>}
+        {check?.status === 'READY' && onRunSingle && <div className="detail-inline-actions">
+          <button type="button" className="button secondary" disabled={!canRunSingle || busy} onClick={() => onRunSingle(row)}>
+            <Play size={15}/> Uji {row.id || 'baris ini'} saja
+          </button>
+        </div>}
       </div>
     </div> : <>
       <p className="detail-message">{result ? formatRouteError(result) : (check.reason || 'Rute belum dihitung.')}</p>
-      {!result && check.status === 'READY' && onRunSingle && <div className="detail-empty-actions">
+      {(result?.sentModes?.length > 0 || result?.googleMessage) && <div className="detail-diagnostic">
+        {result.sentModes?.length > 0 && <p><strong>Moda dikirim ke Google:</strong> {result.sentModes.join(' → ')}</p>}
+        {result.googleMessage && <p><strong>Pesan Google (disaring):</strong> {result.googleMessage}</p>}
+      </div>}
+      {check?.status === 'READY' && onRunSingle && <div className="detail-empty-actions">
         <button type="button" className="button secondary" disabled={!canRunSingle || busy} onClick={() => onRunSingle(row)}>
-          <Play size={15}/> Hitung {row.id || 'baris ini'} saja
+          <Play size={15}/> Uji {row.id || 'baris ini'} saja
         </button>
       </div>}
     </>}
@@ -351,16 +412,26 @@ function App() {
   const [lon, setLon] = useState('')
   const [results, setResults] = useState({})
   const [selected, setSelected] = useState(null)
+  const [singleTargetKey, setSingleTargetKey] = useState('')
+  const [lastSingleTest, setLastSingleTest] = useState(null)
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [importing, setImporting] = useState(false)
   const [exporting, setExporting] = useState(false)
   const [includeNetworkDetails, setIncludeNetworkDetails] = useState(false)
   const [progress, setProgress] = useState(null)
+  const [recoveryProgress, setRecoveryProgress] = useState(null)
+  const [originOverrides, setOriginOverrides] = useState({})
+  const [resolvedOrigins, setResolvedOrigins] = useState({})
+  const [pilotReport, setPilotReport] = useState([])
+  const [pilotMode, setPilotMode] = useState('LIVE')
   const [hydrated, setHydrated] = useState('')
   const stop = useRef(false)
   const running = useRef(false)
   const latest = useRef({})
+  const resolvedOriginsRef = useRef({})
+  const originOverridesRef = useRef({})
+  const recoveryAttemptedRef = useRef(new Set())
   const activeSessions = useRef(new Map())
   const pendingBackup = useRef(null)
   const baseline = useRef({})
@@ -403,7 +474,10 @@ function App() {
   const destination = useMemo(() => readPoint(lat, lon), [lat, lon])
   const departure = date && time ? date + 'T' + time + ':00+07:00' : ''
   const checkpoint = dataset ? JSON.stringify(['google-maps-v1', dataset.fingerprint, demo, departure, demo ? null : destination, demo ? null : lookupId]) : ''
-  const routingRows = useMemo(() => (dataset?.rows || []).map(row => recoverOrigin(row,dataset.headers || [],lookup)), [dataset,lookup])
+  const routingRows = useMemo(
+    () => (dataset?.rows || []).map(row => applyOriginOverride(recoverOrigin(row, dataset.headers || [], lookup), originOverrides[row.key])),
+    [dataset, lookup, originOverrides],
+  )
   const checks = useMemo(() => Object.fromEntries(routingRows.map(row => [row.key, preflight(row, lookup, demo, health)])), [routingRows, lookup, demo, health])
   const ready = useMemo(() => routingRows.filter(row => checks[row.key].status === 'READY'), [routingRows, checks])
 
@@ -411,17 +485,48 @@ function App() {
     const id = ++restoreRead.current
     const candidate = pendingBackup.current
     if (candidate && candidate.dataset.fingerprint === dataset?.fingerprint) {
-      activeSessions.current.set(checkpoint,{results:candidate.results,baseline:candidate.results,
-        progress:candidate.progress || null,retried:new Set(), exportedAt:candidate.exportedAt})
+      activeSessions.current.set(checkpoint,{
+        results: candidate.results,
+        baseline: candidate.results,
+        progress: candidate.progress || null,
+        originOverrides: candidate.originOverrides || {},
+        retried: new Set(),
+        exportedAt: candidate.exportedAt,
+      })
       pendingBackup.current = null
     }
     const restored = activeSessions.current.get(checkpoint)
     latest.current = restored?.results || {}
     baseline.current = restored?.baseline || {}
     retried.current = restored?.retried || new Set()
+    const restoredOverrides = restored?.originOverrides || {}
+    originOverridesRef.current = restoredOverrides
+    setOriginOverrides(restoredOverrides)
+    // Seed resolved origin coordinate cache from dataset rows + restored proxyOrigin results
+    const seededOrigins = {}
+    for (const row of dataset?.rows || []) {
+      const gKey = originGroupKey(row)
+      if (!gKey) continue
+      const savedPt = row.point || lookup[normalize(row.query)] || readPoint(latest.current[row.key]?.proxyOrigin?.lat, latest.current[row.key]?.proxyOrigin?.lon)
+      if (savedPt) {
+        seededOrigins[gKey] = {
+          point: savedPt,
+          label: latest.current[row.key]?.proxyOrigin?.label || row.query,
+          isProxy: Boolean(latest.current[row.key]?.proxyOrigin?.isProxy || latest.current[row.key]?.proxyEstimated),
+          assumption: latest.current[row.key]?.originAssumption || '',
+        }
+      }
+    }
+    resolvedOriginsRef.current = seededOrigins
+    setResolvedOrigins(seededOrigins)
     setResults(latest.current)
     setProgress(restored?.progress || null)
+    recoveryAttemptedRef.current = new Set()
+    setRecoveryProgress(null)
+    setPilotReport([])
     setSelected(null)
+    setSingleTargetKey('')
+    setLastSingleTest(null)
     setHydrated('')
     if (!checkpoint) return
     if (!demo || restored) {setHydrated(checkpoint); return}
@@ -444,10 +549,12 @@ function App() {
     return () => window.removeEventListener('beforeunload',warnBeforeLeaving)
   }, [])
 
-  function updateResults(value, progress) {
+  function updateResults(value, progress, nextOverrides) {
     latest.current = value
+    const overridesVal = nextOverrides ?? originOverridesRef.current
     const session = activeSessions.current.get(checkpoint)
     activeSessions.current.set(checkpoint,{...session,results:value,baseline:baseline.current,
+      originOverrides: overridesVal,
       progress:progress ?? session?.progress ?? null,retried:retried.current})
     setResults(value)
     if (progress) setProgress(progress)
@@ -499,8 +606,9 @@ function App() {
       setLon(String(restored.scenario.lon))
       setLookup(Object.create(null))
       setLookupId('none')
-      setStep(3)
-      setMessage(`Backup dibuka. ${restored.dataset.rows.length} baris sumber dan ${Object.keys(restored.results).length} entri hasil dimuat.`)
+      const missingTotalCount = restored.dataset.rows.filter(r => !hasCompleteTotalDistance(restored.results[r.key]) && r.audit !== 'DUMMY_TEST_EXCLUDE_FROM_ROUTING').length
+      setStep(missingTotalCount > 0 ? 2 : 3)
+      setMessage(`Backup dibuka. ${restored.dataset.rows.length} baris sumber, ${Object.keys(restored.results).length} entri hasil dimuat (${missingTotalCount} baris belum punya jarak total).`)
     } catch (error) {
       setMessage('Backup gagal dibuka. '+error.message)
     } finally {setImporting(false)}
@@ -547,6 +655,7 @@ function App() {
         method: 'POST',
         headers: {'Content-Type': 'application/json', ...(apiKey ? {'X-Route-Lab-Key': apiKey} : {})},
         body: JSON.stringify({
+          rowId: row.id || ('baris-' + row.key),
           origin: point,
           destination,
           query: [row.query, !point && row.city && !normalize(row.query).includes(normalize(row.city)) ? row.city : ''].filter(Boolean).join(', ').slice(0, 220) || undefined,
@@ -593,6 +702,21 @@ function App() {
     }
   }
 
+  function computeBatchProgress(resultMap) {
+    const groups = new Map()
+    for (const row of ready) {
+      const point = row.point || lookup[normalize(row.query)]
+      const key = JSON.stringify([routeKey(row, point), point ? '' : normalize(row.city)])
+      if (!groups.has(key)) groups.set(key, [])
+      groups.get(key).push(row)
+    }
+    let complete = 0
+    for (const rows of groups.values()) {
+      if (rows.every(row => isReusableBatchResult(row, resultMap[row.key]))) complete += 1
+    }
+    return {complete, total: groups.size}
+  }
+
   async function runSingle(targetRow) {
     if (!targetRow || running.current || hydrated !== checkpoint || !departure || (!demo && (!destination || (!apiKey && !health.configured)))) return
     running.current = true
@@ -600,18 +724,40 @@ function App() {
     setMessage('')
     setBusy(true)
     setSelected(targetRow.key)
+    setSingleTargetKey(String(targetRow.key))
     try {
       const point = targetRow.point || lookup[normalize(targetRow.query)]
       let result = await computeRouteForRow(targetRow, point)
       if (result.status === 'OK' && targetRow.networkProxy) {
         result = {...result, status: 'ESTIMATED', reason: 'Perkiraan jaringan jalan untuk moda ride-hailing yang dilaporkan.'}
       }
-      updateResults({...latest.current, [targetRow.key]: preferRetry(latest.current[targetRow.key],result)})
+      const nextResults = {...latest.current, [targetRow.key]: preferRetry(latest.current[targetRow.key], result, targetRow)}
+      const nextProgress = progress || Object.keys(latest.current).length ? computeBatchProgress(nextResults) : null
+      updateResults(nextResults, nextProgress)
+      const testedId = result.testedId || targetRow.id || ('Baris ' + targetRow.key)
+      const sentModes = Array.isArray(result.sentModes) ? result.sentModes : []
+      const finalStatus = shownStatus(result, checks[targetRow.key])
+      setLastSingleTest({
+        id: testedId,
+        sentModes,
+        status: finalStatus,
+        meters: result.meters,
+        googleMessage: result.googleMessage || '',
+        reason: result.reason || '',
+        errorType: result.errorType || '',
+        upstreamStatus: result.upstreamStatus || null,
+        cloudConsoleHint: result.cloudConsoleHint || '',
+      })
       if (demo) {
         await set('route-lab:' + checkpoint, latest.current).catch(() => {})
       }
       if (result.status === 'ERROR') {
-        setMessage('Uji ' + (targetRow.id || 'baris ' + targetRow.key) + ' berhenti. ' + formatRouteError(result))
+        setMessage('Uji ' + testedId + ' gagal. ' + formatRouteError(result))
+      } else if (result.status === 'REVIEW' && result.errorType === 'row_data') {
+        setMessage('Uji ' + testedId + ' masuk Perlu review (kesalahan data satu baris). ' + formatRouteError(result))
+      } else {
+        setMessage(`Uji ${testedId} selesai (${statusLabels[finalStatus] || finalStatus}).` +
+          (sentModes.length ? ` Moda dikirim: ${sentModes.join(' → ')}.` : ''))
       }
     } finally {
       running.current = false
@@ -635,10 +781,12 @@ function App() {
       if (!groups.has(key)) groups.set(key, {point, rows: []})
       groups.get(key).rows.push(row)
     }
-    const isReusable = result => result && result.status !== 'ERROR'
-    const jobs = [...groups.values()].filter(group => retry || group.rows.some(row => !isReusable(latest.current[row.key])))
-    if (!jobs.length && retry) {
-      setMessage('Tidak ada baris yang siap dicoba ulang. Periksa baris yang masih membutuhkan koreksi asal atau moda.')
+    const jobs = [...groups.values()].filter(group => retry || group.rows.some(row => !isReusableBatchResult(row, latest.current[row.key])))
+    if (!jobs.length) {
+      setMessage(retry
+        ? 'Tidak ada baris yang siap dicoba ulang. Periksa baris yang masih membutuhkan koreksi asal atau moda.'
+        : 'Semua baris siap dihitung sudah memiliki hasil. Hasil lama dan progres batch tetap dipertahankan.')
+      if (!retry) setStep(3)
       running.current = false
       setBusy(false)
       return
@@ -650,32 +798,48 @@ function App() {
     let write = Promise.resolve()
     let persistFailed = false
     let halted = false
+    let rowDataReviews = 0
     setProgress({complete, total: groups.size})
     async function worker() {
       for (const [, group] of queue) {
         if (stop.current) break
         const {rows, point} = group
-        const row = rows[0]
-        let result = retry ? null : rows.map(item => latest.current[item.key]).find(isReusable)
+        const row = rows.find(item => !isReusableBatchResult(item, latest.current[item.key])) || rows[0]
+        const reusableSibling = retry ? null : rows.find(item => isReusableBatchResult(item, latest.current[item.key]))
+        let result = reusableSibling ? latest.current[reusableSibling.key] : null
         if (!result) {
           result = await computeRouteForRow(row, point)
         }
         if (result.status === 'OK' && row.networkProxy) result = {...result, status: 'ESTIMATED', reason: 'Perkiraan jaringan jalan untuk moda ride-hailing yang dilaporkan.'}
         if (retry && result.status !== 'ERROR') for (const item of rows) retried.current.add(item.key)
-        const updated = Object.fromEntries(rows.map(item =>
-          [item.key, retry ? preferRetry(latest.current[item.key], result) : result]))
-        complete++
-        updateResults({...latest.current,...updated}, {complete,total:groups.size})
-        if (demo && (complete % 5 === 0 || result.status === 'ERROR')) {
-          const state = latest.current
-          write = write.then(() => set('route-lab:' + checkpoint, state)).catch(() => {persistFailed = true})
-        }
+        const updated = Object.fromEntries(rows.map(item => {
+          const prior = latest.current[item.key]
+          if (!retry && isReusableBatchResult(item, prior)) return [item.key, prior]
+          return [item.key, preferRetry(prior, result, item)]
+        }))
         if (result.status === 'ERROR') {
-          complete -= 1
-          setProgress({complete, total: groups.size})
+          updateResults({...latest.current, ...updated}, {complete, total: groups.size})
+          if (demo) {
+            const state = latest.current
+            write = write.then(() => set('route-lab:' + checkpoint, state)).catch(() => {persistFailed = true})
+          }
           halted = true
           stop.current = true
-          setMessage('Antrean dijeda. ' + formatRouteError(result))
+          const testedId = result.testedId || row.id || ('Baris ' + row.key)
+          const pauseLead = result.errorType === 'request_mapping'
+            ? `Antrean dijeda pada ${testedId} karena kesalahan pemetaan request API. Perbaiki pemetaan sebelum melanjutkan batch.`
+            : `Antrean dijeda pada ${testedId}.`
+          setMessage(pauseLead + ' ' + formatRouteError(result))
+          break
+        }
+        if (result.status === 'REVIEW' && result.errorType === 'row_data') {
+          rowDataReviews += rows.length
+        }
+        complete += 1
+        updateResults({...latest.current, ...updated}, {complete, total: groups.size})
+        if (demo && complete % 5 === 0) {
+          const state = latest.current
+          write = write.then(() => set('route-lab:' + checkpoint, state)).catch(() => {persistFailed = true})
         }
         if (demo) await new Promise(resolve => setTimeout(resolve, 22))
       }
@@ -685,9 +849,13 @@ function App() {
       await write
       if (demo) await set('route-lab:' + checkpoint, latest.current).catch(() => {persistFailed = true})
       if (persistFailed) setMessage(current => (current ? current + ' ' : '') + 'Penyimpanan progres browser gagal. Ekspor hasil sebelum menutup tab.')
-      if (!stop.current && complete === groups.size) setStep(3)
-      if (capped && !stop.current) setMessage(retry ? 'Batch kecil selesai. Klik Hitung ulang perlu review untuk grup berikutnya.'
-        : 'Segmen ini selesai. Klik Lanjutkan batch untuk menghitung sisa grup.')
+      const reviewNote = rowDataReviews ? ` ${rowDataReviews} baris masuk Perlu review karena data baris tidak valid, dan batch tetap dilanjutkan.` : ''
+      if (!stop.current && complete === groups.size) {
+        if (reviewNote) setMessage('Batch selesai.' + reviewNote)
+        setStep(3)
+      }
+      if (capped && !stop.current) setMessage((retry ? 'Batch kecil selesai. Klik Hitung ulang perlu review untuk grup berikutnya.'
+        : 'Segmen ini selesai. Klik Lanjutkan batch untuk menghitung sisa grup.') + reviewNote)
       if (stop.current && !halted) setMessage('Batch dijeda. Hasil yang sudah tampil tersedia selama tab ini terbuka.')
     } finally {
       running.current = false
@@ -705,10 +873,400 @@ function App() {
     finally {setExporting(false)}
   }
 
+  function downloadSessionBackup() {
+    if (!dataset) return
+    const payload = createSessionBackup({
+      dataset,
+      results: latest.current,
+      scenario: {date, time, lat, lon, demo},
+      filename,
+      progress,
+      originOverrides: originOverridesRef.current,
+    })
+    downloadJson(payload, `TRL_Astra_Backup_${date || 'sesi'}.json`)
+    setMessage('Backup sesi JSON diunduh. Seluruh hasil lama, pemulihan, dan konfirmasi asal tersimpan.')
+  }
+
+  function confirmOrigin(row, selection) {
+    if (!row || !selection) return
+    const nextOverrides = {
+      ...originOverridesRef.current,
+      [row.key]: {
+        label: selection.label || selection.query,
+        query: selection.query || selection.label,
+        city: selection.city || row.city || '',
+        point: selection.point || null,
+        precision: selection.precision || 'ADMINISTRATIVE_CENTER_PROXY',
+        note: `Titik asal dikonfirmasi pengguna (${selection.label || selection.query}) — Estimasi berbasis proxy.`,
+      },
+    }
+    originOverridesRef.current = nextOverrides
+    setOriginOverrides(nextOverrides)
+    if (selection.point) {
+      const updatedRow = applyOriginOverride(row, nextOverrides[row.key])
+      const gKey = originGroupKey(updatedRow)
+      if (gKey) {
+        resolvedOriginsRef.current = {
+          ...resolvedOriginsRef.current,
+          [gKey]: {point: selection.point, label: selection.label || selection.query, isProxy: true, assumption: nextOverrides[row.key].note},
+        }
+        setResolvedOrigins({...resolvedOriginsRef.current})
+      }
+    }
+    retried.current.delete(row.key)
+    recoveryAttemptedRef.current.delete(row.key)
+    updateResults(latest.current, progress, nextOverrides)
+    setMessage(`Titik asal ${row.id || 'Baris ' + row.key} dikonfirmasi (${selection.label || selection.query}) dan masuk antrean pemulihan.`)
+  }
+
+  function recordResolvedOrigin(row, result) {
+    const gKey = originGroupKey(row)
+    const pt = readPoint(result?.proxyOrigin?.lat, result?.proxyOrigin?.lon)
+    if (!gKey || !pt) return
+    resolvedOriginsRef.current = {
+      ...resolvedOriginsRef.current,
+      [gKey]: {
+        point: pt,
+        label: result.proxyOrigin?.label || row.query,
+        isProxy: Boolean(result.proxyOrigin?.isProxy || result.proxyEstimated),
+        assumption: result.originAssumption || '',
+      },
+    }
+    setResolvedOrigins({...resolvedOriginsRef.current})
+  }
+
+  async function runRecoveryRow(row, info) {
+    const prior = latest.current[row.key]
+    const idLabel = row.id || ('Baris ' + row.key)
+    if (hasCompleteTotalDistance(prior)) {
+      return {
+        result: prior,
+        halted: false,
+        report: {
+          key: row.key,
+          id: idLabel,
+          pathway: info.pathway,
+          modeLabel: isSimulatedResult(prior) ? 'Simulasi' : 'Live Google Maps',
+          fixed: 'Jarak total lama dipertahankan.',
+          totalMeters: prior.meters,
+          partialMeters: null,
+          altMeters: null,
+          altOperator: '',
+          remainingIssue: '',
+        },
+      }
+    }
+
+    if (info.pathway === 'NEEDS_ORIGIN_CONFIRMATION') {
+      return {
+        result: prior,
+        halted: false,
+        report: {
+          key: row.key,
+          id: idLabel,
+          pathway: info.pathway,
+          modeLabel: demo ? 'Simulasi' : 'Live Google Maps',
+          fixed: 'Menunggu konfirmasi wilayah/koordinat asal oleh pengguna.',
+          totalMeters: null,
+          partialMeters: measuredPartialMeters(prior),
+          altMeters: Number.isFinite(prior?.observedCandidateMeters) ? prior.observedCandidateMeters : null,
+          altOperator: (prior?.observedCandidateOperators || []).join(' → '),
+          remainingIssue: info.reason,
+        },
+      }
+    }
+
+    // Pathway 3: Partial route with all displayed legs measured — audit & reconcile first
+    if (info.pathway === 'PARTIAL_ALL_MEASURED') {
+      const reconciled = reconcilePartialRoute(row, prior)
+      if (reconciled.complete) {
+        const merged = preferRetry(prior, reconciled.reconciledResult, row)
+        return {
+          result: merged,
+          halted: false,
+          report: {
+            key: row.key,
+            id: idLabel,
+            pathway: info.pathway,
+            modeLabel: isSimulatedResult(merged) ? 'Simulasi' : 'Live Google Maps',
+            fixed: 'Urutan moda, akses, transfer, dan akses akhir terverifikasi lengkap; jarak total dijumlahkan.',
+            totalMeters: merged.meters,
+            partialMeters: null,
+            altMeters: null,
+            altOperator: '',
+            remainingIssue: '',
+          },
+        }
+      }
+      // Still missing segment(s) locally — try live/demo lookup to see if full route can be found
+      const gKey = originGroupKey(row)
+      const cached = gKey ? resolvedOriginsRef.current[gKey] : null
+      const point = row.point || lookup[normalize(row.query)] || cached?.point || readPoint(prior?.proxyOrigin?.lat, prior?.proxyOrigin?.lon)
+      let fresh = await computeRouteForRow(row, point)
+      if (fresh.status === 'ERROR') {
+        const enrichedPrior = {...prior, partialMeters: reconciled.partialMeters, missingSegments: reconciled.missingSegments}
+        return {result: enrichedPrior, errorResult: fresh, halted: true}
+      }
+      if (fresh.auditStatus === 'PARTIAL_ESTIMATE') {
+        const freshReconciled = reconcilePartialRoute(row, fresh)
+        if (freshReconciled.complete) fresh = freshReconciled.reconciledResult
+        else fresh = {...fresh, partialMeters: freshReconciled.partialMeters, missingSegments: freshReconciled.missingSegments}
+      }
+      const merged = preferRetry(
+        {...prior, partialMeters: reconciled.partialMeters, missingSegments: reconciled.missingSegments},
+        fresh,
+        row,
+      )
+      const finalHasTotal = hasCompleteTotalDistance(merged)
+      return {
+        result: merged,
+        halted: false,
+        report: {
+          key: row.key,
+          id: idLabel,
+          pathway: info.pathway,
+          modeLabel: isSimulatedResult(merged) ? 'Simulasi' : 'Live Google Maps',
+          fixed: finalHasTotal
+            ? 'Rute parsial berhasil dilengkapi dan diverifikasi penuh.'
+            : 'Segmen terukur diaudit; jarak parsial dipertahankan dan bagian hilang dicatat.',
+          totalMeters: finalHasTotal ? merged.meters : null,
+          partialMeters: finalHasTotal ? null : measuredPartialMeters(merged),
+          altMeters: Number.isFinite(merged?.observedCandidateMeters) ? merged.observedCandidateMeters : null,
+          altOperator: (merged?.observedCandidateOperators || merged?.foundModes || []).join(' → '),
+          remainingIssue: finalHasTotal ? '' : (merged?.missingSegments?.join(' ') || merged?.reason || ''),
+        },
+      }
+    }
+
+    // Pathways 1, 2, 4, 5: check saved/cached origin first (reuses M-037 coordinate for M-035!)
+    const gKey = originGroupKey(row)
+    const cachedOrigin = gKey ? resolvedOriginsRef.current[gKey] : null
+    const reusedFromGroup = Boolean(!row.point && !lookup[normalize(row.query)] && cachedOrigin?.point)
+    const point = row.point || lookup[normalize(row.query)] || cachedOrigin?.point || readPoint(prior?.proxyOrigin?.lat, prior?.proxyOrigin?.lon)
+
+    let fresh = await computeRouteForRow(row, point)
+    if (fresh.status === 'ERROR') {
+      return {result: prior, errorResult: fresh, halted: true}
+    }
+    if (fresh.status === 'OK' && row.networkProxy) {
+      fresh = {...fresh, status: 'ESTIMATED', reason: 'Perkiraan jaringan jalan untuk moda ride-hailing yang dilaporkan.'}
+    }
+    if (reusedFromGroup && cachedOrigin?.point) {
+      const reuseNote = cachedOrigin.isProxy
+        ? 'Estimasi berbasis proxy (memakai ulang koordinat hasil lokasi/wilayah identik).'
+        : 'Memakai ulang koordinat asal dari lokasi/wilayah identik.'
+      fresh = {
+        ...fresh,
+        proxyEstimated: fresh.proxyEstimated || cachedOrigin.isProxy,
+        status: (fresh.status === 'OK' && cachedOrigin.isProxy) ? 'ESTIMATED' : fresh.status,
+        proxyOrigin: fresh.proxyOrigin || {
+          lat: cachedOrigin.point.lat,
+          lon: cachedOrigin.point.lon,
+          label: cachedOrigin.label || row.query,
+          isProxy: Boolean(cachedOrigin.isProxy),
+        },
+        originAssumption: [fresh.originAssumption, reuseNote].filter(Boolean).join(' '),
+      }
+    }
+    recordResolvedOrigin(row, fresh)
+
+    if (fresh.auditStatus === 'PARTIAL_ESTIMATE') {
+      const freshReconciled = reconcilePartialRoute(row, fresh)
+      if (freshReconciled.complete) fresh = freshReconciled.reconciledResult
+      else fresh = {...fresh, partialMeters: freshReconciled.partialMeters, missingSegments: freshReconciled.missingSegments}
+    }
+
+    const merged = preferRetry(prior, fresh, row)
+    const finalHasTotal = hasCompleteTotalDistance(merged)
+    const fixedParts = []
+    if (reusedFromGroup) fixedParts.push('Koordinat asal dipakai ulang dari lokasi identik')
+    else if (info.pathway === 'ORIGIN_LOOKUP' && merged.proxyOrigin) fixedParts.push(merged.proxyOrigin.isProxy ? 'Koordinat proxy wilayah diselesaikan' : 'Koordinat asal diselesaikan')
+    if (info.pathway === 'TRANSFER_WALK_GAP' && finalHasTotal) {
+      fixedParts.push(merged.legs?.some(l => l.rescheduledTransfer)
+        ? 'Jarak jalan kaki transfer dihitung & sambungan berikutnya ditemukan'
+        : 'Jarak jalan kaki transfer dipulihkan dari jaringan jalan kaki')
+    }
+    if (finalHasTotal && !fixedParts.length) fixedParts.push('Jarak total berhasil dihitung & diverifikasi')
+    if (!finalHasTotal && Number.isFinite(merged?.observedCandidateMeters)) fixedParts.push('Kandidat alternatif & operator asli dicatat')
+    if (!finalHasTotal && !fixedParts.length) fixedParts.push('Diperiksa ulang · belum mendapat jarak total penuh')
+
+    return {
+      result: merged,
+      halted: false,
+      report: {
+        key: row.key,
+        id: idLabel,
+        pathway: info.pathway,
+        modeLabel: isSimulatedResult(merged) ? 'Simulasi' : 'Live Google Maps',
+        fixed: fixedParts.join('; ') + '.',
+        totalMeters: finalHasTotal ? merged.meters : null,
+        partialMeters: finalHasTotal ? null : measuredPartialMeters(merged),
+        altMeters: Number.isFinite(merged?.observedCandidateMeters) ? merged.observedCandidateMeters : null,
+        altOperator: (merged?.observedCandidateOperators || (Number.isFinite(merged?.observedCandidateMeters) ? merged?.foundModes : []) || []).join(' → '),
+        remainingIssue: finalHasTotal
+          ? ''
+          : (merged?.missingSegments?.join(' ') || merged?.reason || 'Belum memenuhi verifikasi penuh.'),
+      },
+    }
+  }
+
+  async function runPilotTests() {
+    if (running.current || hydrated !== checkpoint || !priorityRows.length || !departure || (!demo && (!destination || (!apiKey && !health.configured)))) return
+    running.current = true
+    stop.current = false
+    setBusy(true)
+    setMessage('')
+    setPilotMode(demo ? 'SIMULATION' : 'LIVE')
+    const reports = []
+    let halted = false
+    try {
+      for (const row of priorityRows) {
+        if (stop.current) break
+        const info = recoveryPlan.byRow[row.key] || {pathway: 'UNRECORDED_RECOVERABLE', recoverable: true}
+        const outcome = await runRecoveryRow(row, info)
+        if (outcome.halted && outcome.errorResult) {
+          halted = true
+          stop.current = true
+          const err = outcome.errorResult
+          setMessage(`Uji target dijeda pada ${row.id || row.key}. ` + formatRouteError(err))
+          reports.push({
+            key: row.key,
+            id: row.id || ('Baris ' + row.key),
+            pathway: info.pathway,
+            modeLabel: demo ? 'Simulasi' : 'Live Google Maps',
+            fixed: 'Dijeda karena error bersama API.',
+            totalMeters: null,
+            partialMeters: measuredPartialMeters(outcome.result),
+            altMeters: null,
+            altOperator: '',
+            remainingIssue: formatRouteError(err),
+          })
+          break
+        }
+        if (outcome.result) {
+          updateResults({...latest.current, [row.key]: outcome.result}, progress)
+        }
+        if (outcome.report) reports.push(outcome.report)
+      }
+      setPilotReport(reports)
+      if (demo) await set('route-lab:' + checkpoint, latest.current).catch(() => {})
+      if (!halted) {
+        const modeText = demo ? 'Simulasi (data sintetis)' : 'Live Google Maps'
+        setMessage(`Uji ${reports.length} ID target selesai (${modeText}). Periksa laporan per ID dan rekap pemulihan sebelum menjalankan batch penuh.`)
+      }
+    } finally {
+      running.current = false
+      setBusy(false)
+    }
+  }
+
+  async function runRecoveryBatch() {
+    if (running.current || hydrated !== checkpoint || !recoveryPlan?.queue.length || !departure || (!demo && (!destination || (!apiKey && !health.configured)))) return
+    running.current = true
+    stop.current = false
+    setBusy(true)
+    setMessage('')
+
+    // Group ORIGIN_LOOKUP items by queryGroup so identical locations (e.g. M-037 -> M-035) run back-to-back and share coordinates!
+    const allOrdered = [...recoveryPlan.queue].sort((a, b) => {
+      const order = {PARTIAL_ALL_MEASURED: 0, ORIGIN_LOOKUP: 1, TRANSFER_WALK_GAP: 2, UNVERIFIED_SERVICE: 3, UNRECORDED_RECOVERABLE: 4}
+      const oa = order[a.info.pathway] ?? 5
+      const ob = order[b.info.pathway] ?? 5
+      if (oa !== ob) return oa - ob
+      return String(a.info.queryGroup || '').localeCompare(String(b.info.queryGroup || ''))
+    })
+    let remainingQueue = allOrdered.filter(({row}) => !recoveryAttemptedRef.current.has(row.key))
+    if (!remainingQueue.length) {
+      recoveryAttemptedRef.current.clear()
+      remainingQueue = allOrdered
+    }
+    const alreadyDone = allOrdered.length - remainingQueue.length
+    const limit = demo ? remainingQueue.length : Math.min(1000, Math.max(1, Number.parseInt(batchLimit, 10) || 10))
+    const batch = remainingQueue.slice(0, limit)
+    const capped = batch.length < remainingQueue.length
+    let processedCount = 0
+    let recoveredCount = 0
+    let rowDataReviews = 0
+    let halted = false
+    setRecoveryProgress({complete: alreadyDone, total: allOrdered.length})
+
+    try {
+      for (const {row, info} of batch) {
+        if (stop.current) break
+        const hadTotalBefore = hasCompleteTotalDistance(latest.current[row.key])
+        const outcome = await runRecoveryRow(row, info)
+        if (outcome.halted && outcome.errorResult) {
+          const err = outcome.errorResult
+          if (outcome.result) updateResults({...latest.current, [row.key]: outcome.result}, progress)
+          halted = true
+          stop.current = true
+          const pauseLead = err.errorType === 'request_mapping'
+            ? `Pemulihan dijeda pada ${row.id || row.key} karena kesalahan format/pemetaan request API.`
+            : `Pemulihan dijeda pada ${row.id || row.key} karena kendala bersama (kuota/akses/konfigurasi API).`
+          setMessage(pauseLead + ' ' + formatRouteError(err))
+          break
+        }
+        recoveryAttemptedRef.current.add(row.key)
+        if (outcome.result) {
+          if (!hadTotalBefore && hasCompleteTotalDistance(outcome.result)) recoveredCount += 1
+          if (outcome.result.status === 'REVIEW' && outcome.result.errorType === 'row_data') rowDataReviews += 1
+          updateResults({...latest.current, [row.key]: outcome.result}, progress)
+        }
+        processedCount += 1
+        setRecoveryProgress({complete: alreadyDone + processedCount, total: allOrdered.length})
+        if (demo) await new Promise(resolve => setTimeout(resolve, 18))
+      }
+      if (demo) await set('route-lab:' + checkpoint, latest.current).catch(() => {})
+      if (!halted) {
+        const reviewNote = rowDataReviews ? ` ${rowDataReviews} baris gagal karena datanya dicatat sebagai Perlu review dan batch tetap lanjut.` : ''
+        if (stop.current) {
+          setMessage(`Pemulihan dijeda (${alreadyDone + processedCount}/${allOrdered.length} baris diproses, ${recoveredCount} jarak total baru). Hasil sementara tetap tersimpan.${reviewNote}`)
+        } else if (capped) {
+          setMessage(`Batch kecil pemulihan selesai (${alreadyDone + processedCount}/${allOrdered.length} baris diproses, ${recoveredCount} jarak total baru). Klik Lanjutkan untuk batch berikutnya.${reviewNote}`)
+        } else {
+          setMessage(`Pemulihan jarak kosong selesai (${alreadyDone + processedCount}/${allOrdered.length} baris diproses, ${recoveredCount} jarak total baru).${reviewNote}`)
+        }
+      }
+    } finally {
+      running.current = false
+      setBusy(false)
+    }
+  }
+
+  const recoveryPlan = useMemo(
+    () => dataset ? buildRecoveryPlan(routingRows, results, checks, {headers: dataset.headers || [], lookup, resolvedOrigins, originOverrides}) : null,
+    [dataset, routingRows, results, checks, lookup, resolvedOrigins, originOverrides],
+  )
+  const recap = useMemo(
+    () => dataset ? summarizeRecoveryRecap(routingRows, results, baseline.current, checks, {headers: dataset.headers || [], lookup, resolvedOrigins, originOverrides}) : null,
+    [dataset, routingRows, results, checks, lookup, resolvedOrigins, originOverrides],
+  )
+  const priorityRows = useMemo(() => pickPriorityTestRows(routingRows), [routingRows])
+
   const resultRow = routingRows.find(row => row.key === selected)
-  const singleTestRow = ready.find(row => row.key === selected) || ready.find(row => normalize(row.id) === 'm-002') || ready[0]
-  const canRun = !importing && hydrated === checkpoint && Boolean(ready.length) && Boolean(departure)
+  const singleTestRow = useMemo(() => {
+    if (singleTargetKey) {
+      const picked = ready.find(row => String(row.key) === String(singleTargetKey))
+      if (picked) return picked
+    }
+    return ready.find(row => row.key === selected)
+      || ready.find(row => ['m-032', 'm-038'].includes(normalize(row.id)))
+      || ready.find(row => failedFromLrtMappingBug(row, results[row.key]))
+      || ready.find(row => results[row.key]?.status === 'ERROR')
+      || ready.find(row => normalize(row.id) === 'm-002')
+      || ready[0]
+  }, [ready, singleTargetKey, selected, results])
+  const pendingResumeCount = useMemo(
+    () => ready.filter(row => !isReusableBatchResult(row, results[row.key])).length,
+    [ready, results],
+  )
+  const lrtBugCount = useMemo(
+    () => ready.filter(row => failedFromLrtMappingBug(row, results[row.key])).length,
+    [ready, results],
+  )
+  const canRunRecovery = !importing && hydrated === checkpoint && Boolean(departure)
     && (demo || (Boolean(destination) && Boolean(apiKey || health.configured)))
+  const canRun = canRunRecovery && Boolean(ready.length)
   const processed = (dataset?.rows || []).filter(row => auditCategory(results[row.key],checks[row.key]) === 'Estimasi lengkap').length
   const incompleteSuccess = counts.OK + counts.SIMULATED + counts.ESTIMATED - processed
   const canRetry = canRun && !demo && ready.some(row => retryNeeded(results[row.key]) && !retried.current.has(row.key))
@@ -800,42 +1358,96 @@ function App() {
                   <small>{apiKey ? 'Key sesi aktif' : health.configured ? 'Menggunakan Google Maps key dari Secrets' : 'Belum ada key'}{health.backendStatus ? ' · ' + health.backendStatus : ''}</small>
                 </div>
               </div>}
+            {lastSingleTest && <div className={'single-test-card' + (lastSingleTest.status === 'ERROR' ? ' single-test-error' : lastSingleTest.status === 'REVIEW' ? ' single-test-review' : '')} role="status" aria-label="Hasil uji satu baris">
+              <div className="single-test-head">
+                <div>
+                  <strong>Uji 1 baris: {lastSingleTest.id}</strong>
+                  <small>{lastSingleTest.sentModes.length ? 'Moda dikirim: ' + lastSingleTest.sentModes.join(' → ') : 'Moda dikirim: belum mengirim request Routes API'}</small>
+                </div>
+                <Badge status={lastSingleTest.status}/>
+              </div>
+              <div className="single-test-body">
+                {Number.isFinite(lastSingleTest.meters) && <p><strong>Jarak:</strong> {formatKm(lastSingleTest.meters)}</p>}
+                {lastSingleTest.googleMessage && <p><strong>Pesan Google (disaring):</strong> {lastSingleTest.googleMessage}</p>}
+                {!lastSingleTest.googleMessage && lastSingleTest.reason && <p><strong>Keterangan:</strong> {lastSingleTest.reason}</p>}
+              </div>
+            </div>}
             <div className="run-actions">
-              {progress && <div className="progress" aria-live="polite"><progress value={progress.complete} max={progress.total || 1}/><span>{progress.complete} / {progress.total} grup diperiksa</span></div>}
-              {!busy && singleTestRow && <button type="button" className="button secondary" disabled={!canRun} onClick={() => runSingle(singleTestRow)}>
-                <Route size={16}/> Uji {singleTestRow.id || '1 baris'}
-              </button>}
+              {progress && <div className="progress" aria-live="polite"><progress value={progress.complete} max={progress.total || 1}/><span>{progress.complete} / {progress.total} grup diperiksa{lrtBugCount ? ` · ${lrtBugCount} gagal HTTP 400` : ''}</span></div>}
+              {!busy && ready.length > 0 && <div className="single-test-controls">
+                <select className="single-target-select" aria-label="Pilih baris uji tunggal" value={singleTestRow ? String(singleTestRow.key) : ''} onChange={event => {
+                  setSingleTargetKey(event.target.value)
+                  const num = Number(event.target.value)
+                  if (Number.isInteger(num)) setSelected(num)
+                }}>
+                  {ready.map(row => {
+                    const rowRes = results[row.key]
+                    const tag = failedFromLrtMappingBug(row, rowRes) ? ' · gagal 400' : rowRes?.status === 'ERROR' ? ' · gagal' : ''
+                    return <option key={row.key} value={String(row.key)}>
+                      {(row.id || 'Baris ' + row.key) + ' — ' + (row.modeText || 'Moda').slice(0, 36) + tag}
+                    </option>
+                  })}
+                </select>
+                {singleTestRow && <button type="button" className="button secondary" disabled={!canRun} onClick={() => runSingle(singleTestRow)}>
+                  <Route size={16}/> Uji {singleTestRow.id || '1 baris'} saja
+                </button>}
+              </div>}
               {busy ? <button type="button" className="button secondary" onClick={() => {stop.current = true; setMessage('Antrean akan dijeda setelah permintaan aktif selesai.')}}><Pause size={16}/> Jeda</button> :
                 <button type="button" className="button primary" disabled={!canRun} onClick={() => void run()}>
-                  <Play size={16}/>{Object.keys(results).length ? 'Lanjutkan batch' : 'Jalankan batch'}
+                  <Play size={16}/>{Object.keys(results).length ? `Lanjutkan batch (${number.format(pendingResumeCount)})` : 'Jalankan batch'}
                 </button>}
             </div>
           </section>}
-          {step === 3 && <div className="results-actions">
-            <button type="button" className="button secondary" disabled={busy} onClick={() => setStep(2)}><ArrowLeft size={16}/> Pengaturan rute</button>
-            <div>
-              {!demo && (busy
-                ? <button type="button" className="button secondary" onClick={() => { stop.current = true }}><Pause size={16}/> Jeda</button>
-                : <button type="button" className="button secondary" disabled={!canRetry} onClick={() => void run(true)}><Route size={16}/> Hitung ulang perlu review</button>)}
-              {!demo && <label className="radio"><input type="checkbox" checked={includeNetworkDetails}
-                onChange={event => setIncludeNetworkDetails(event.target.checked)}/> Sertakan detail rute yang berizin ekspor</label>}
-              <button type="button" className="button primary" disabled={exporting || hydrated !== checkpoint} onClick={saveResults}>
-                <ArrowDownToLine size={16}/>{exporting ? 'Menyiapkan…' : 'Ekspor hasil Excel'}
-              </button>
+          {step === 2 && <RecoveryPanel
+            recoveryPlan={recoveryPlan}
+            recap={recap}
+            priorityRows={priorityRows}
+            pilotReport={pilotReport}
+            pilotMode={pilotMode}
+            demo={demo}
+            canRun={canRunRecovery}
+            busy={busy}
+            recoveryProgress={recoveryProgress}
+            onRunPilot={() => void runPilotTests()}
+            onRunRecovery={() => void runRecoveryBatch()}
+            onPause={() => {stop.current = true; setMessage('Pemulihan akan dijeda setelah permintaan aktif selesai.')}}
+            onDownloadBackup={downloadSessionBackup}
+            onSelectRow={setSelected}
+            onConfirmOrigin={confirmOrigin}
+            rows={routingRows}
+          />}
+          {step === 3 && <>
+            <RecoveryRecap recap={recap} demo={demo} onDownloadBackup={downloadSessionBackup} busy={busy}/>
+            <div className="results-actions">
+              <button type="button" className="button secondary" disabled={busy} onClick={() => setStep(2)}><ArrowLeft size={16}/> Pengaturan & pemulihan</button>
+              <div>
+                {!demo && (busy
+                  ? <button type="button" className="button secondary" onClick={() => { stop.current = true }}><Pause size={16}/> Jeda</button>
+                  : <button type="button" className="button secondary" disabled={!canRunRecovery || !recoveryPlan?.counts.recoverable} onClick={() => void runRecoveryBatch()}>
+                    <Route size={16}/> Pulihkan jarak kosong ({number.format(recoveryPlan?.counts.recoverable || 0)})
+                  </button>)}
+                {!demo && <label className="radio"><input type="checkbox" checked={includeNetworkDetails}
+                  onChange={event => setIncludeNetworkDetails(event.target.checked)}/> Sertakan detail rute yang berizin ekspor</label>}
+                <button type="button" className="button primary" disabled={exporting || hydrated !== checkpoint} onClick={saveResults}>
+                  <ArrowDownToLine size={16}/>{exporting ? 'Menyiapkan…' : 'Ekspor hasil Excel'}
+                </button>
+              </div>
             </div>
-          </div>}
+          </>}
           <Table rows={routingRows} results={results} checks={checks} onSelect={setSelected} selected={selected}/>
           <Detail
             row={resultRow}
             result={results[selected]}
             check={checks[selected]}
+            recoveryInfo={recoveryPlan?.byRow?.[selected]}
             browserKey={health.mapKey}
             mapKeySameAsBackend={health.mapKeySameAsBackend}
             mapKeyInvalidFormat={health.mapKeyInvalidFormat}
             destination={destination}
-            canRunSingle={canRun}
+            canRunSingle={canRunRecovery}
             busy={busy}
             onRunSingle={runSingle}
+            onConfirmOrigin={confirmOrigin}
           />
         </>}
       </div>

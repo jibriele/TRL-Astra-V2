@@ -84,12 +84,13 @@ test('driving uses a coordinate waypoint and one Routes API call', async () => {
 })
 
 test('an ambiguous geocode never reaches Routes API', async () => {
-  let calls = 0
-  const result = await planGoogle(parseInput({...input, origin: null, query: 'Asal Contoh, Jakarta'}), key, async () => {
-    calls += 1
+  const urls = []
+  const result = await planGoogle(parseInput({...input, origin: null, query: 'Asal Contoh, Jakarta'}), key, async url => {
+    urls.push(String(url))
+    if (String(url).includes('places:searchText')) return payload({places: []})
     return payload({status: 'OK', results: [{place_id: 'a'}, {place_id: 'b'}]})
   }, now)
-  assert.equal(calls, 1)
+  assert.equal(urls.some(u => u.includes('computeRoutes')), false)
   assert.equal(result.status, 'REVIEW')
 })
 
@@ -878,6 +879,436 @@ test('M-019 / M-021 prioritizes KRL and stitches TransJakarta connection from al
   assert.equal(result.status, 'ESTIMATED')
   assert.deepEqual(result.legs.map(l => l.mode), ['KRL', 'TJ', 'WALK'])
   assert.equal(result.meters, 26300)
+})
+
+test('LRT, LRTJ, and LRTJB always send LIGHT_RAIL (never TRAM) in all transitPreferences.allowedTravelModes paths including multimodal and fallback discovery', async () => {
+  const {buildAllowedTravelModes, classifyOperator} = await import('../src/google.mjs')
+  assert.deepEqual(buildAllowedTravelModes(['LRT']), ['LIGHT_RAIL'])
+  assert.deepEqual(buildAllowedTravelModes(['LRTJ', 'TJ']), ['LIGHT_RAIL', 'BUS'])
+  assert.deepEqual(buildAllowedTravelModes(['LRTJB'], {includeBus: true}), ['LIGHT_RAIL', 'BUS'])
+  // Preserve TRAM when reading vehicle types from Google's response
+  assert.equal(classifyOperator({name: 'Light Rail Line', vehicle: {type: 'TRAM'}}), 'LRT')
+  assert.equal(classifyOperator({name: 'Light Rail Line', vehicle: {type: 'LIGHT_RAIL'}}), 'LRT')
+  assert.equal(classifyOperator({name: 'LRT Jabodebek Cibubur Line', vehicle: {type: 'TRAM'}}), 'LRTJB')
+
+  // Single-mode M-032 LRTJB + multimodal M-038 MOTOR -> LRTJ -> TJ with Places 403 fallback
+  const sentAllowedModes = []
+  const m032 = parseInput({
+    rowId: 'M-032',
+    origin: {lat: -6.25, lon: 106.95},
+    destination: {lat: -6.1675, lon: 106.79},
+    query: 'Bekasi Barat',
+    modeText: 'LRT Jabodebek',
+    modes: ['LRTJB'],
+    departure,
+  })
+  const lrtjbRes = await planGoogle(m032, key, async (_url, options = {}) => {
+    const body = JSON.parse(options.body)
+    if (body.transitPreferences?.allowedTravelModes) {
+      sentAllowedModes.push(body.transitPreferences.allowedTravelModes)
+    }
+    return payload({
+      routes: [{
+        distanceMeters: 18500,
+        duration: '2400s',
+        legs: [{
+          steps: [{
+            travelMode: 'TRANSIT',
+            distanceMeters: 18500,
+            transitDetails: {
+              transitLine: {name: 'LRT Jabodebek Bekasi Line', vehicle: {type: 'TRAM'}},
+              stopDetails: {
+                departureStop: {name: 'Stasiun LRT Bekasi Barat'},
+                arrivalStop: {name: 'Stasiun LRT Dukuh Atas'},
+                departureTime: '2026-12-04T00:35:00Z',
+                arrivalTime: '2026-12-04T01:15:00Z',
+              },
+            },
+          }],
+        }],
+      }],
+    })
+  }, now)
+  assert.equal(lrtjbRes.status, 'ESTIMATED')
+  assert.equal(lrtjbRes.auditStatus, 'COMPLETE_ESTIMATE')
+  assert.equal(lrtjbRes.testedId, 'M-032')
+  assert.ok(lrtjbRes.sentModes.includes('TRANSIT [LIGHT_RAIL]'))
+  assert.equal(lrtjbRes.legs[0].mode, 'LRTJB')
+
+  // Multimodal M-038: MOTOR -> LRTJ -> TJ with Places 403 forcing Routes fallback discovery + connecting TJ leg
+  const m038 = parseInput({
+    rowId: 'M-038',
+    origin: {lat: -6.156, lon: 106.909},
+    destination: {lat: -6.1675, lon: 106.79},
+    query: 'Kelapa Gading, Jakarta Utara',
+    originPrecision: 'DISTRICT_AREA',
+    modeText: 'Sepeda Motor → LRT Jakarta → TransJakarta (Busway)',
+    modes: ['MOTOR', 'LRTJ', 'TJ'],
+    departure,
+  })
+  let transitCalls = 0
+  const m038Res = await planGoogle(m038, key, async (url, options = {}) => {
+    const href = String(url)
+    const body = options.body ? JSON.parse(options.body) : null
+    if (body?.transitPreferences?.allowedTravelModes) {
+      sentAllowedModes.push(body.transitPreferences.allowedTravelModes)
+    }
+    if (href.includes('places.googleapis.com')) {
+      return payload({error: {code: 403, status: 'PERMISSION_DENIED', message: 'Places disabled'}}, 403)
+    }
+    if (body?.travelMode === 'TWO_WHEELER') {
+      return payload({routes: [{distanceMeters: 2100, duration: '300s', legs: [{steps: [{travelMode: 'TWO_WHEELER', distanceMeters: 2100, staticDuration: '300s'}]}]}]})
+    }
+    if (body?.travelMode === 'TRANSIT') {
+      transitCalls += 1
+      if (transitCalls <= 2) {
+        return payload({
+          routes: [{
+            distanceMeters: 6200,
+            duration: '900s',
+            legs: [{
+              steps: [{
+                travelMode: 'TRANSIT',
+                distanceMeters: 5800,
+                transitDetails: {
+                  transitLine: {name: 'LRT Jakarta', vehicle: {type: 'TRAM'}},
+                  stopDetails: {
+                    departureStop: {name: 'Stasiun LRT Boulevard Utara', location: {latLng: {latitude: -6.157, longitude: 106.905}}},
+                    arrivalStop: {name: 'Stasiun LRT Velodrome', location: {latLng: {latitude: -6.192, longitude: 106.89}}},
+                    departureTime: '2026-12-04T00:38:00Z',
+                    arrivalTime: '2026-12-04T00:50:00Z',
+                  },
+                },
+              }],
+            }],
+          }],
+        })
+      }
+      // Connecting TransJakarta leg from Velodrome
+      return payload({
+        routes: [{
+          distanceMeters: 11400,
+          duration: '1500s',
+          legs: [{
+            steps: [{
+              travelMode: 'TRANSIT',
+              distanceMeters: 11000,
+              transitDetails: {
+                transitLine: {name: 'Koridor 4', agencies: [{name: 'PT Transportasi Jakarta'}]},
+                stopDetails: {
+                  departureStop: {name: 'Halte Pemuda Rawamangun', location: {latLng: {latitude: -6.192, longitude: 106.89}}},
+                  arrivalStop: {name: 'Halte Grogol', location: {latLng: {latitude: -6.166, longitude: 106.789}}},
+                  departureTime: '2026-12-04T00:55:00Z',
+                  arrivalTime: '2026-12-04T01:20:00Z',
+                },
+              },
+            }],
+          }],
+        }],
+      })
+    }
+    if (body?.travelMode === 'WALK') {
+      return payload({routes: [{distanceMeters: 450, duration: '360s', legs: [{steps: [{travelMode: 'WALK', distanceMeters: 450, staticDuration: '360s'}]}]}]})
+    }
+    throw new Error('Unexpected fetch: ' + href)
+  }, now)
+  assert.equal(m038Res.status, 'ESTIMATED')
+  assert.equal(m038Res.testedId, 'M-038')
+  assert.ok(sentAllowedModes.length >= 3)
+  for (const modes of sentAllowedModes) {
+    assert.equal(modes.includes('TRAM'), false, 'TRAM must never be sent in allowedTravelModes')
+  }
+  assert.ok(sentAllowedModes.some(modes => modes.includes('LIGHT_RAIL')))
+})
+
+test('HTTP 400 differentiates request-mapping errors (pauses batch) from single-row data errors (REVIEW) and sanitizes secrets/addresses', async t => {
+  const {sanitizeGoogleMessage} = await import('../src/google.mjs')
+  const secretKey = 'AIzaSyFakeKeyForSanitizationTest1234567890'
+  const privateAddress = 'Jl. Melati No. 88 RT 04/05 Kel. Rahasia, Jakarta Timur'
+  const sanitized = sanitizeGoogleMessage(
+    `Invalid value at 'origin.address' ("${privateAddress}") using key=${secretKey}`,
+    [secretKey, privateAddress],
+  )
+  assert.equal(sanitized.includes(secretKey), false)
+  assert.equal(sanitized.includes('Melati'), false)
+  assert.match(sanitized, /Invalid value at 'origin\.address'/)
+
+  let scenario = 'mapping'
+  const app = await createApp({key: secretKey, mapKey: '', destination: input.destination}, {
+    apiOnly: true,
+    fetcher: async () => {
+      if (scenario === 'mapping') {
+        return payload({
+          error: {
+            code: 400,
+            status: 'INVALID_ARGUMENT',
+            message: `Invalid JSON payload received. Unknown name "TRAM" at 'transit_preferences.allowed_travel_modes[0]' with key=${secretKey}`,
+          },
+        }, 400)
+      }
+      return payload({
+        error: {
+          code: 400,
+          status: 'INVALID_ARGUMENT',
+          message: `Could not geocode origin.address "${privateAddress}" for request`,
+        },
+      }, 400)
+    },
+  })
+  const server = app.listen(0, '127.0.0.1')
+  t.after(() => server.close())
+  await once(server, 'listening')
+  const url = 'http://127.0.0.1:' + server.address().port
+
+  // 1. Request-mapping 400 -> HTTP 422 ERROR (pauses batch) with testedId, sentModes, sanitized googleMessage
+  scenario = 'mapping'
+  const mappingRes = await fetch(url + '/api/route', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Route-Lab-Key': secretKey},
+    body: JSON.stringify({
+      ...input,
+      rowId: 'M-032',
+      query: privateAddress,
+      modes: ['LRTJB'],
+      modeText: 'LRT Jabodebek',
+    }),
+  })
+  assert.equal(mappingRes.status, 422)
+  const mappingRaw = await mappingRes.text()
+  assert.equal(mappingRaw.includes(secretKey), false)
+  assert.equal(mappingRaw.includes('Melati'), false)
+  const mappingBody = JSON.parse(mappingRaw)
+  assert.equal(mappingBody.status, 'ERROR')
+  assert.equal(mappingBody.code, 'GOOGLE_REQUEST_MAPPING')
+  assert.equal(mappingBody.errorType, 'request_mapping')
+  assert.equal(mappingBody.upstreamStatus, 400)
+  assert.equal(mappingBody.testedId, 'M-032')
+  assert.deepEqual(mappingBody.sentModes, ['TRANSIT [LIGHT_RAIL]'])
+  assert.match(mappingBody.googleMessage, /allowed_travel_modes/)
+
+  // 2. Single-row data 400 -> HTTP 200 REVIEW (row_data) so batch continues
+  scenario = 'row_data'
+  const rowRes = await fetch(url + '/api/route', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json', 'X-Route-Lab-Key': secretKey},
+    body: JSON.stringify({
+      ...input,
+      rowId: 'M-038',
+      query: privateAddress,
+      modes: ['LRTJ'],
+      modeText: 'LRT Jakarta',
+    }),
+  })
+  assert.equal(rowRes.status, 200)
+  const rowRaw = await rowRes.text()
+  assert.equal(rowRaw.includes(secretKey), false)
+  assert.equal(rowRaw.includes('Melati'), false)
+  const rowBody = JSON.parse(rowRaw)
+  assert.equal(rowBody.status, 'REVIEW')
+  assert.equal(rowBody.errorType, 'row_data')
+  assert.equal(rowBody.upstreamStatus, 400)
+  assert.equal(rowBody.testedId, 'M-038')
+  assert.deepEqual(rowBody.sentModes, ['TRANSIT [LIGHT_RAIL]'])
+  assert.match(rowBody.googleMessage, /origin\.address/)
+})
+
+test('M-019 / M-114 missed transfer walk reschedules next connecting departure and produces complete total distance', async () => {
+  const stop = (name, latitude, longitude) => ({name, location: {latLng: {latitude, longitude}}})
+  const krlEnd = stop('Stasiun Tanah Abang', -6.1856, 106.8109)
+  const tjStart = stop('Halte Jati Baru', -6.1825, 106.8135)
+  const initialRoute = {
+    duration: '3600s',
+    legs: [{
+      steps: [
+        {
+          travelMode: 'TRANSIT',
+          distanceMeters: 21000,
+          transitDetails: {
+            transitLine: {name: 'KRL Commuter Line', agencies: [{name: 'KAI Commuter'}]},
+            stopDetails: {
+              departureStop: stop('Stasiun Depok', -6.404, 106.817),
+              arrivalStop: krlEnd,
+              departureTime: '2026-12-04T00:35:00Z',
+              arrivalTime: '2026-12-04T01:10:00Z',
+            },
+          },
+        },
+        {travelMode: 'WALK', staticDuration: '120s'},
+        {
+          travelMode: 'TRANSIT',
+          distanceMeters: 4200,
+          transitDetails: {
+            transitLine: {name: 'Koridor 8', nameShort: '8', agencies: [{name: 'PT Transportasi Jakarta'}]},
+            stopDetails: {
+              departureStop: tjStart,
+              arrivalStop: stop('Halte Grogol', -6.166, 106.789),
+              departureTime: '2026-12-04T01:12:00Z',
+              arrivalTime: '2026-12-04T01:28:00Z',
+            },
+          },
+        },
+        {travelMode: 'WALK', distanceMeters: 400, staticDuration: '300s'},
+      ],
+    }],
+  }
+  const nextConnectionRoute = {
+    distanceMeters: 4600,
+    duration: '1200s',
+    legs: [{
+      steps: [
+        {
+          travelMode: 'TRANSIT',
+          distanceMeters: 4200,
+          transitDetails: {
+            transitLine: {name: 'Koridor 8', nameShort: '8', agencies: [{name: 'PT Transportasi Jakarta'}]},
+            stopDetails: {
+              departureStop: tjStart,
+              arrivalStop: stop('Halte Grogol', -6.166, 106.789),
+              departureTime: '2026-12-04T01:22:00Z',
+              arrivalTime: '2026-12-04T01:38:00Z',
+            },
+          },
+        },
+        {travelMode: 'WALK', distanceMeters: 400, staticDuration: '300s'},
+      ],
+    }],
+  }
+
+  let transitCount = 0
+  let walkRequested = false
+  let rescheduledDeparture = ''
+  const result = await planGoogle(parseInput({
+    rowId: 'M-114',
+    origin: {lat: -6.404, lon: 106.817},
+    destination: {lat: -6.1675, lon: 106.79},
+    modeText: 'KRL Commuter Line → TransJakarta (Busway)',
+    modes: ['KRL', 'TJ'],
+    departure,
+  }), key, async (_url, options = {}) => {
+    const body = JSON.parse(options.body)
+    if (body.travelMode === 'WALK') {
+      walkRequested = true
+      return payload({routes: [{distanceMeters: 620, duration: '480s'}]})
+    }
+    if (body.travelMode === 'TRANSIT') {
+      transitCount += 1
+      if (transitCount === 1) return payload({routes: [initialRoute]})
+      rescheduledDeparture = body.departureTime
+      return payload({routes: [nextConnectionRoute]})
+    }
+    throw new Error('Unexpected mode: ' + body.travelMode)
+  }, now)
+
+  assert.equal(walkRequested, true)
+  assert.equal(transitCount, 2)
+  assert.equal(rescheduledDeparture, '2026-12-04T01:18:00.000Z')
+  assert.equal(result.auditStatus, 'COMPLETE_ESTIMATE')
+  assert.equal(result.meters, 21000 + 620 + 4200 + 400)
+  assert.equal(result.legs[1].meters, 620)
+  assert.equal(result.legs[1].rescheduledTransfer, true)
+})
+
+test('M-037 falls back from empty Geocoding to Places Text Search matching city and to verifiable admin proxy when exact address fails', async () => {
+  const resPlaces = await planGoogle(parseInput({
+    rowId: 'M-037',
+    origin: null,
+    query: 'Citra Raya Cikupa',
+    originCity: 'Kabupaten Tangerang',
+    destination: {lat: -6.1675, lon: 106.79},
+    modeText: 'Sepeda Motor',
+    modes: ['MOTOR'],
+    departure,
+  }), key, async (url, options = {}) => {
+    const href = String(url)
+    if (href.includes('maps/api/geocode')) return payload({status: 'ZERO_RESULTS', results: []})
+    if (href.includes('places:searchText')) {
+      return payload({
+        places: [
+          {id: 'p-wrong', displayName: {text: 'Citra Raya'}, formattedAddress: 'Surabaya, Jawa Timur', location: {latitude: -7.28, longitude: 112.64}},
+          {id: 'p-match', displayName: {text: 'Citra Raya Cikupa'}, formattedAddress: 'Cikupa, Kabupaten Tangerang, Banten', location: {latitude: -6.246, longitude: 106.525}},
+        ],
+      })
+    }
+    const body = JSON.parse(options.body)
+    assert.equal(body.travelMode, 'TWO_WHEELER')
+    assert.equal(body.origin.placeId, 'p-match')
+    return payload({routes: [{distanceMeters: 31500, duration: '3600s', legs: [{steps: [{travelMode: 'TWO_WHEELER', distanceMeters: 31500, staticDuration: '3600s'}]}]}]})
+  }, now)
+
+  assert.equal(resPlaces.auditStatus, 'COMPLETE_ESTIMATE')
+  assert.equal(resPlaces.meters, 31500)
+  assert.equal(resPlaces.proxyOrigin.lat, -6.246)
+  assert.equal(resPlaces.proxyOrigin.lon, 106.525)
+
+  let geocodeCalls = 0
+  const resProxy = await planGoogle(parseInput({
+    rowId: 'M-037',
+    origin: null,
+    query: 'Jl. Gang Sempit Tidak Terdaftar No. 99',
+    originCity: 'Kabupaten Tangerang',
+    destination: {lat: -6.1675, lon: 106.79},
+    modeText: 'Sepeda Motor',
+    modes: ['MOTOR'],
+    departure,
+  }), key, async (url) => {
+    const href = String(url)
+    if (href.includes('maps/api/geocode')) {
+      geocodeCalls += 1
+      if (geocodeCalls === 1) return payload({status: 'ZERO_RESULTS', results: []})
+      return payload({
+        status: 'OK',
+        results: [{place_id: 'proxy-kab-tangerang', formatted_address: 'Kabupaten Tangerang, Banten, Indonesia', geometry: {location: {lat: -6.266, lng: 106.481}}}],
+      })
+    }
+    if (href.includes('places:searchText')) return payload({places: []})
+    return payload({routes: [{distanceMeters: 36800, duration: '4200s', legs: [{steps: [{travelMode: 'TWO_WHEELER', distanceMeters: 36800, staticDuration: '4200s'}]}]}]})
+  }, now)
+
+  assert.equal(resProxy.status, 'ESTIMATED')
+  assert.equal(resProxy.proxyEstimated, true)
+  assert.equal(resProxy.meters, 36800)
+  assert.match(resProxy.originAssumption, /Estimasi berbasis proxy/)
+})
+
+test('unverified service captures unrestricted alternative distance and actual operator when restricted mode has no route', async () => {
+  let call = 0
+  const result = await planGoogle(parseInput({
+    rowId: 'M-055',
+    origin: {lat: -6.25, lon: 106.95},
+    destination: {lat: -6.1675, lon: 106.79},
+    modeText: 'LRT Jabodebek',
+    modes: ['LRTJB'],
+    departure,
+  }), key, async (_url, options = {}) => {
+    call += 1
+    const body = JSON.parse(options.body)
+    if (call === 1) {
+      assert.deepEqual(body.transitPreferences.allowedTravelModes, ['LIGHT_RAIL'])
+      return payload({routes: []})
+    }
+    return payload({
+      routes: [{
+        distanceMeters: 21400,
+        duration: '2900s',
+        legs: [{
+          steps: [{
+            travelMode: 'TRANSIT',
+            distanceMeters: 21400,
+            transitDetails: {
+              transitLine: {name: 'Cikarang Line', agencies: [{name: 'KAI Commuter'}]},
+              stopDetails: {departureStop: {name: 'Stasiun Bekasi'}, arrivalStop: {name: 'Stasiun Grogol'}, departureTime: '2026-12-04T00:35:00Z', arrivalTime: '2026-12-04T01:20:00Z'},
+            },
+          }],
+        }],
+      }],
+    })
+  }, now)
+
+  assert.equal(result.status, 'REVIEW')
+  assert.equal(result.auditStatus, 'UNVERIFIED_SERVICE')
+  assert.equal(result.meters, null)
+  assert.equal(result.observedCandidateMeters, 21400)
+  assert.ok(result.observedCandidateOperators.some(op => /KRL|KAI Commuter/i.test(op)))
 })
 
 

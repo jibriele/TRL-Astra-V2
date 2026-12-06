@@ -1,4 +1,5 @@
 import {auditStatusLabels, MODES, statusLabels} from './domain.mjs'
+import {hasCompleteTotalDistance, isSimulatedResult, measuredPartialMeters} from './recovery.mjs'
 
 const groups = [
   ['Estimasi lengkap', 'Estimasi tercatat', 'Jarak total tersedia untuk rute dengan hasil terukur.'],
@@ -27,6 +28,7 @@ export function auditCategory(result, check) {
   return auditStatusLabels[result.auditStatus] || groups[2][0]
 }
 
+
 export async function exportAuditWorkbook(dataset, results, checks, options = {}) {
   const {Workbook} = (await import('exceljs')).default
   const book = new Workbook()
@@ -36,6 +38,8 @@ export async function exportAuditWorkbook(dataset, results, checks, options = {}
   const counts = new Map(groups.map(([label]) => [label,0]))
   const previousResults = options.baseline || {}
   let distances = 0
+  let liveDistances = 0
+  let simulatedDistances = 0
 
   const setup = (sheet, title, widths) => {
     sheet.columns = [{width:2.83}, ...widths.map(width => ({width,style:{font,alignment:{vertical:'middle'}}}))]
@@ -61,26 +65,51 @@ export async function exportAuditWorkbook(dataset, results, checks, options = {}
   const segmentRows = []
   for (const row of dataset.rows) {
     const result = results[row.key]
-    const category = auditCategory(result, checks[row.key])
+    const check = checks[row.key]
+    const category = auditCategory(result, check)
     const original = previousResults[row.key]
     const external = allowed(result)
-    const partialMeters = category === groups[1][0] && external
-      ? (result?.legs || []).filter(leg => Number.isFinite(leg.meters) && leg.verifiedOperator !== false)
-        .map(leg => leg.meters) : []
+    const hasVerifiedTotal = hasCompleteTotalDistance(result)
+    const partialMetersVal = category === groups[1][0] && external ? measuredPartialMeters(result) : null
+    const altOperators = external && Number.isFinite(result?.observedCandidateMeters)
+      ? (Array.isArray(result.observedCandidateOperators) && result.observedCandidateOperators.length
+        ? result.observedCandidateOperators.join(' → ')
+        : (Array.isArray(result.foundModes) ? result.foundModes.join(' → ') : null))
+      : null
+    const finalReason = [
+      result?.reason || check?.reason || '',
+      Array.isArray(result?.missingSegments) && result.missingSegments.length
+        ? 'Bagian hilang: ' + result.missingSegments.join(' ')
+        : '',
+    ].filter(Boolean).join(' ') || null
+    const runModeLabel = !result
+      ? 'Belum dihitung'
+      : isSimulatedResult(result)
+        ? 'Simulasi'
+        : 'Live Google Maps'
+
     counts.set(category, counts.get(category)+1)
-    if (external && Number.isFinite(result.meters)) distances++
+    if (external && hasVerifiedTotal) {
+      distances++
+      if (isSimulatedResult(result)) simulatedDistances++
+      else liveDistances++
+    }
     detailRows.push([
       row.id || null,row.key,row.city || cellByHeader(row,'Asal_Kota_Kabupaten_Teridentifikasi'),
       cellByHeader(row,'Asal_Kecamatan_Teridentifikasi'),row.modeText || null,
-      groups.find(group => group[0] === category)[1],category,result?.selectedPrimaryMode || checks[row.key]?.primaryLabel || null,
+      groups.find(group => group[0] === category)[1],category,result?.selectedPrimaryMode || check?.primaryLabel || null,
       external && Array.isArray(result.foundModes) ? result.foundModes.join(' → ') : null,
-      external ? number(result.meters,1000) : null,external ? number(result.seconds,60) : null,
+      external && hasVerifiedTotal ? number(result.meters,1000) : null,
+      external ? number(result.seconds,60) : null,
       external ? number(result.wait,60) : null,precision[row.precision] || row.precision || null,
       result?.source || null,result?.status || null,row.audit || null,
-      partialMeters.length ? partialMeters.reduce((a,b)=>a+b,0)/1000 : null,
+      Number.isFinite(partialMetersVal) ? partialMetersVal/1000 : null,
       external ? number(result.observedCandidateMeters,1000) : null,
-      original ? auditCategory(original, checks[row.key]) : null,
+      original ? auditCategory(original, check) : null,
       [result?.modeAssumption,result?.originAssumption || row.originAssumption].filter(Boolean).join(' ') || null,
+      altOperators,
+      finalReason,
+      runModeLabel,
     ])
     if (!external) continue
     for (const [index,leg] of (result.legs || []).entries()) {
@@ -105,7 +134,7 @@ export async function exportAuditWorkbook(dataset, results, checks, options = {}
   put(summary,16,['Total baris sumber',{formula:'SUM(C10:C15)',result:dataset.rows.length},1])
   const review = groups.slice(1,5).reduce((total,[label])=>total+counts.get(label),0)
   put(summary,18,['Perlu review (gabungan)',{formula:'SUM(C11:C14)',result:review},review/dataset.rows.length])
-  put(summary,19,['Estimasi dengan jarak total',distances,null,'Jumlah jarak total yang tercantum pada workbook ini.'])
+  put(summary,19,['Estimasi dengan jarak total',distances,null,`Live Google Maps: ${liveDistances} · Simulasi: ${simulatedDistances}`])
   put(summary,21,['Cara membaca hasil'])
   put(summary,22,['Asal proxy mewakili lokasi perkiraan. Hasil adalah estimasi jaringan pada waktu skenario.'])
   put(summary,23,['Jarak parsial adalah jumlah segmen yang dapat dipakai. Jarak kandidat alternatif memakai operator atau urutan berbeda.'])
@@ -120,12 +149,13 @@ export async function exportAuditWorkbook(dataset, results, checks, options = {}
   for (let row=10;row<=18;row++) summary.getCell('D'+row).numFmt='0.0%'
   summary.pageSetup = {orientation:'landscape',fitToPage:true,fitToWidth:1,fitToHeight:1,printArea:'A1:E26'}
 
-  setup(detail,'Hasil routing per responden',[16,12,23,22,52,19,29,25,66,16,16,16,27,18,17,37,20,24,29,48])
+  setup(detail,'Hasil routing per responden',[16,12,23,22,52,19,29,25,66,16,16,16,27,18,17,37,20,24,29,48,36,56,18])
   put(detail,5,[`Sumber: ${options.filename || 'Workbook impor'} / ${dataset.sheet || 'Sheet sumber'} dan hasil sesi TRL-Astra.`])
   table(detail,'HasilResponden',['ID responden','Baris sumber','Kota / kabupaten','Kecamatan','Moda dilaporkan',
     'Status ringkas','Kategori audit','Moda utama dipilih','Moda yang ditemukan','Jarak total (km)','Durasi (menit)',
     'Tunggu (menit)','Presisi asal','Sumber rute','Kode hasil asli','Audit data sumber','Jarak parsial (km)',
-    'Jarak kandidat alternatif (km)','Kategori hasil awal','Asumsi moda / asal'],detailRows)
+    'Jarak kandidat alternatif (km)','Kategori hasil awal','Asumsi moda / asal',
+    'Operator kandidat alternatif','Status akhir & alasan','Mode uji'],detailRows)
   setup(segments,'Rincian segmen perjalanan',[16,12,11,25,24,24,30,34,34,15,16,34])
   put(segments,5,['Sumber: hasil sesi TRL-Astra. Telusuri data berdasarkan ID responden dan baris sumber.'])
   table(segments,'SegmenPerjalanan',['ID responden','Baris sumber','Urutan','Kategori audit','Moda segmen','Layanan / jalur',
@@ -135,9 +165,9 @@ export async function exportAuditWorkbook(dataset, results, checks, options = {}
     sheet.getRow(6).height = 24
   }
   for (const [index,row] of detailRows.entries()) {
-    const height = Math.max(1,Math.ceil((row[4]?.length || 0)/48),Math.ceil((row[8]?.length || 0)/60))
+    const height = Math.max(1,Math.ceil((row[4]?.length || 0)/48),Math.ceil((row[8]?.length || 0)/60),Math.ceil((row[21]?.length || 0)/56))
     if (height > 1) detail.getRow(index+7).height = height*14+2
-    for (const column of ['F','J','U']) detail.getCell(column+(index+7)).alignment = {vertical:'middle',wrapText:true}
+    for (const column of ['F','J','U','V','W']) detail.getCell(column+(index+7)).alignment = {vertical:'middle',wrapText:true}
   }
   return book.xlsx.writeBuffer()
 }
